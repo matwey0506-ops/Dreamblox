@@ -1,3 +1,13 @@
+"""
+Учебный бэкенд-сервер (FastAPI) для собственного игрового клиента-песочницы.
+
+Запуск локально:
+    uvicorn server:app --host 0.0.0.0 --port 8000 --reload
+
+Запуск на Render (Start Command):
+    uvicorn server:app --host 0.0.0.0 --port $PORT
+"""
+
 import json
 import logging
 import os
@@ -162,6 +172,61 @@ async def get_asset(id: str):
 @app.get("/v1/settings")
 async def voice_settings():
     return {"isVoiceEnabled": True}
+
+
+# ---------------------------------------------------------------------------
+# 6. Стартовые запросы мобильного клиента (Splash Screen)
+# ---------------------------------------------------------------------------
+
+# 6.1. Телеметрия/аналитика: просто подтверждаем получение
+@app.get("/mobile/pbe")
+@app.post("/mobile/pbe")
+async def mobile_pbe():
+    return {"status": "ok"}
+
+
+# 6.2. Проверка версии приложения: "None" = обновление не требуется
+@app.get("/v1/app-version")
+@app.get("/mobileapi/check-app-version")
+async def check_app_version():
+    return {"data": {"UpgradeAction": "None"}}
+
+
+# 6.3. Инициализация устройства
+@app.get("/device/initialize")
+@app.post("/device/initialize")
+async def device_initialize():
+    return {
+        "browserTrackerId": 123456789,
+        "appDeviceIdentifier": "android-device-1",
+    }
+
+
+# 6.4. Переводы и локализация интерфейса.
+# Если клиент ожидает другую структуру ответа, это будет видно в логах —
+# тогда поправьте формат здесь.
+@app.get("/v1/translations")
+async def translations():
+    # Пустой словарь локализации без ошибки 404
+    return {"data": {}}
+
+
+@app.get("/v1/translations/supported-locales")
+async def supported_locales():
+    return {
+        "data": [
+            {"locale": "en_us", "name": "English (US)"},
+            {"locale": "ru_ru", "name": "Русский"},
+        ]
+    }
+
+
+# 6.5. Клиентские политики (Universal App Configuration / GUAC):
+# для любого behavior_name возвращаем пустой валидный JSON-объект
+@app.get("/universal-app-configuration/v1/behaviors/{behavior_name}/content")
+async def uac_behavior_content(behavior_name: str):
+    log.info("Запрошена политика (behavior): %s", behavior_name)
+    return {}
 
 
 # ---------------------------------------------------------------------------
