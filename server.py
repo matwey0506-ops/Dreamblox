@@ -34,6 +34,13 @@ GAME_PORT = int(os.getenv("GAME_PORT", "53640"))
 # Тестовый CSRF-токен, который сервер добавляет в каждый ответ
 CSRF_TOKEN = "test_csrf_token"
 
+# Тестовое значение сессионной cookie .ROBLOSECURITY (не настоящий токен:
+# это просто строка-заглушка длинного реалистичного вида)
+SESSION_COOKIE_VALUE = (
+    "_|WARNING:-DO-NOT-SHARE-THIS.--Sharing-this-will-allow-someone-to-log-in-"
+    "as-you-and-to-steal-your-ROBUX-and-items.|_1234567890ABCDEF"
+)
+
 # Заголовки, значения которых нельзя печатать в логи хостинга
 SENSITIVE_HEADERS = {"authorization", "cookie", "set-cookie", "x-api-key"}
 
@@ -312,20 +319,25 @@ async def signup_or_login(request: Request):
     current_user["name"] = name
     log.info("Вход/регистрация: пользователь %s", name)
 
-    user_obj = {"id": 1, "name": name, "displayName": name}
-    if "signup" in request.url.path:
-        # Формат ответа регистрации
-        payload = {"userId": 1, "user": user_obj, "starterPlaceId": 1818}
-    else:
-        # Формат ответа входа
-        payload = {"user": user_obj, "isBanned": False}
+    # Для регистрации и входа отдаём сразу все поля, которые могут
+    # ожидать разные версии клиента
+    payload = {
+        "userId": 1,
+        "user": {"id": 1, "name": name, "displayName": name},
+        "isBanned": False,
+        "starterPlaceId": 1818,
+    }
     response = JSONResponse(payload)
-    # Тестовая сессионная cookie
+    # Тестовая сессионная cookie на год. secure=True + samesite="none"
+    # работают только по HTTPS (на Render он включён).
     response.set_cookie(
         key=".ROBLOSECURITY",
-        value="test_security_cookie_12345",
-        httponly=True,
+        value=SESSION_COOKIE_VALUE,
+        max_age=31536000,
         path="/",
+        httponly=True,
+        secure=True,
+        samesite="none",
     )
     return response
 
@@ -384,16 +396,31 @@ async def locales_supported():
 
 
 # 8.2. Профиль пользователя
-@app.get("/my/account/json")
 @app.get("/mobileapi/userinfo")
-async def account_info():
-    name = current_name()
+async def mobile_userinfo():
     return {
         "UserID": 1,
+        "UserName": current_name(),
+        "RobuxBalance": 1000,
+        "TicketsBalance": 0,
+        "IsAnyBuildersClubMember": False,
+        "ThumbnailUrl": "",
+    }
+
+
+@app.get("/my/account/json")
+async def my_account_json():
+    name = current_name()
+    return {
         "UserId": 1,
-        "UserName": name,
         "Name": name,
         "DisplayName": name,
+        "IsEmailVerified": True,
+        "AgeBracket": 0,
+        "UserAbove13": True,
+        # Доп. поля из прежней версии, на случай если клиент их читает
+        "UserID": 1,
+        "UserName": name,
         "RobuxBalance": 1000,
         "TicketsBalance": 0,
         "IsAnyBuildersClubMember": False,
@@ -440,6 +467,36 @@ async def signup_field_valid():
         "errorCode": 0,
         "errorMessage": "",
     }
+
+
+# ---------------------------------------------------------------------------
+# 10. Проверки сессии сразу после входа/регистрации.
+# Все отвечают 200 даже без cookie: в тестовом режиме игрок всегда авторизован.
+# ---------------------------------------------------------------------------
+
+@app.get("/v1/account/pin")
+async def account_pin():
+    return {"isEnabled": False, "unlockedUntil": None}
+
+
+@app.get("/v1/user/screens/contact-upsell")
+async def contact_upsell():
+    return {"screenType": "None"}
+
+
+@app.get("/v1/birthdate")
+async def birthdate():
+    return {"birthMonth": 1, "birthDay": 14, "birthYear": 2006}
+
+
+@app.get("/v1/gender")
+async def gender():
+    return {"gender": 2}
+
+
+@app.get("/v1/description")
+async def description():
+    return {"description": "Welcome to DreamBlox!"}
 
 
 # ---------------------------------------------------------------------------
