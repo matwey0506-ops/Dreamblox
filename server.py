@@ -13,6 +13,7 @@ import logging
 import os
 import time
 from pathlib import Path
+from urllib.parse import parse_qs
 
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
@@ -277,12 +278,21 @@ async def counters_increment():
 @app.post("/v2/login")
 @app.post("/v1/login")
 async def signup_or_login(request: Request):
-    # Тело запроса читаем безопасно: оно может быть пустым или не JSON.
+    # Тело запроса читаем безопасно: оно может быть пустым, JSON или
+    # form-urlencoded (username=...&password=...). Принимаем любые поля.
     # Тело (там пароль) намеренно НЕ пишется в логи.
+    body = {}
     try:
-        body = await request.json()
-        if not isinstance(body, dict):
-            body = {}
+        raw = await request.body()
+        text = raw.decode("utf-8", errors="ignore").strip()
+        if text:
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, dict):
+                    body = parsed
+            except ValueError:
+                # Не JSON — пробуем как form-urlencoded
+                body = {k: v[0] for k, v in parse_qs(text).items() if v}
     except Exception:
         body = {}
 
@@ -308,6 +318,98 @@ async def signup_or_login(request: Request):
         path="/",
     )
     return response
+
+
+# ---------------------------------------------------------------------------
+# 8. Локализация, профиль и начальные данные главного меню
+# ---------------------------------------------------------------------------
+
+def current_name() -> str:
+    """Имя вошедшего игрока (из памяти) или Player1 по умолчанию."""
+    return current_user["name"] or "Player1"
+
+
+# 8.1. Список поддерживаемых локалей
+@app.get("/v1/locales/user-localization-locus-supported-locales")
+@app.get("/v1/locales/supported-locales")
+async def locales_supported():
+    return {
+        "data": [
+            {
+                "locale": {
+                    "id": 1,
+                    "locale": "en_us",
+                    "name": "English",
+                    "nativeName": "English",
+                    "language": {
+                        "id": 41,
+                        "name": "English",
+                        "nativeName": "English",
+                        "languageCode": "en",
+                    },
+                },
+                "isEnabledForFullExperience": True,
+                "isEnabledForSignupAndLogin": True,
+                "isEnabledForInGameUgc": True,
+            },
+            {
+                "locale": {
+                    "id": 2,
+                    "locale": "ru_ru",
+                    "name": "Russian",
+                    "nativeName": "Русский",
+                    "language": {
+                        "id": 42,
+                        "name": "Russian",
+                        "nativeName": "Русский",
+                        "languageCode": "ru",
+                    },
+                },
+                "isEnabledForFullExperience": True,
+                "isEnabledForSignupAndLogin": True,
+                "isEnabledForInGameUgc": True,
+            },
+        ]
+    }
+
+
+# 8.2. Профиль пользователя
+@app.get("/my/account/json")
+@app.get("/mobileapi/userinfo")
+async def account_info():
+    name = current_name()
+    return {
+        "UserID": 1,
+        "UserId": 1,
+        "UserName": name,
+        "Name": name,
+        "DisplayName": name,
+        "RobuxBalance": 1000,
+        "TicketsBalance": 0,
+        "IsAnyBuildersClubMember": False,
+        "ThumbnailUrl": "",
+    }
+
+
+# 8.3. Данные главного меню: пустые, но валидные списки
+@app.get("/v1/games/sorts")
+@app.get("/games/list-json")
+async def games_sorts():
+    return {"sorts": [], "games": []}
+
+
+# 8.4. Баланс валюты
+@app.get("/v1/users/1/currency")
+@app.get("/economy/v1/users/1/currency")
+async def user_currency():
+    return {"robux": 1000}
+
+
+# 8.5. Присутствие (онлайн-статус) пользователей
+@app.post("/v1/presence/users")
+@app.get("/v1/presence/users")
+async def presence_users():
+    return {"userPresences": []}
 
 
 # ---------------------------------------------------------------------------
