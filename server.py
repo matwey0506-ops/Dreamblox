@@ -431,14 +431,22 @@ async def presence_users():
 @app.get("/signup/is-password-valid")
 @app.post("/signup/is-password-valid")
 async def signup_field_valid():
-    return {"data": {"IsValid": True, "ErrorCode": 0, "ErrorMessage": ""}}
+    # Плоский JSON без обёртки "data", ключи в обоих регистрах
+    return {
+        "IsValid": True,
+        "ErrorCode": 0,
+        "ErrorMessage": "",
+        "isValid": True,
+        "errorCode": 0,
+        "errorMessage": "",
+    }
 
 
 # ---------------------------------------------------------------------------
 # Служебные маршруты
 # ---------------------------------------------------------------------------
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD", "POST"])
 async def root():
     """Проверка живости (Render использует её как health check)."""
     return {"status": "ok"}
