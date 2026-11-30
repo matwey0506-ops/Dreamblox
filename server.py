@@ -500,6 +500,39 @@ async def description():
 
 
 # ---------------------------------------------------------------------------
+# 11. Полный профиль игрока и права управления
+# ---------------------------------------------------------------------------
+
+@app.get("/users/account-info")
+@app.get("/v1/users/account-info")
+async def users_account_info():
+    name = current_name()  # имя текущего игрока из памяти или Player1
+    return {
+        "UserId": 1,
+        "Username": name,
+        "DisplayName": name,
+        "HasPasswordSet": True,
+        "Email": None,
+        "AgeBracket": 0,
+        # Тестовые «админские» роли для пользователя с id = 1
+        "Roles": ["Soothsayer", "Administrator"],
+        "MembershipType": 4,
+        "RobuxBalance": 999999999,
+        "NotificationCount": 0,
+        "EmailNotificationEnabled": False,
+        "PasswordNotificationEnabled": False,
+    }
+
+
+@app.get("/users/{user_id}/canmanage/{asset_id}")
+async def can_manage_asset(user_id: str, asset_id: str):
+    """Пользователь с id = 1 может управлять любым ассетом."""
+    if user_id == "1":
+        return {"Success": True, "CanManage": True}
+    return {"Success": True, "CanManage": False}
+
+
+# ---------------------------------------------------------------------------
 # Служебные маршруты
 # ---------------------------------------------------------------------------
 
