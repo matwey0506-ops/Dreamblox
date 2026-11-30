@@ -31,6 +31,9 @@ ASSETS_DIR.mkdir(exist_ok=True)  # создаём, если её ещё нет
 GAME_HOST = os.getenv("GAME_HOST", "127.0.0.1")
 GAME_PORT = int(os.getenv("GAME_PORT", "53640"))
 
+# Тестовый CSRF-токен, который сервер добавляет в каждый ответ
+CSRF_TOKEN = "test_csrf_token"
+
 # Заголовки, значения которых нельзя печатать в логи хостинга
 SENSITIVE_HEADERS = {"authorization", "cookie", "set-cookie", "x-api-key"}
 
@@ -65,6 +68,10 @@ async def log_requests(request: Request, call_next):
     log.info("   Headers: %s", json.dumps(headers, ensure_ascii=False))
 
     response = await call_next(request)
+
+    # CSRF-заглушка: отдаём токен в каждом ответе, чтобы клиент 2021 года
+    # никогда не застревал на проверке (первый POST -> 403 -> повтор с токеном).
+    response.headers["x-csrf-token"] = CSRF_TOKEN
 
     elapsed_ms = (time.perf_counter() - started) * 1000
     log.info("← %s %s -> %s (%.1f мс)", request.method, request.url.path,
@@ -273,6 +280,7 @@ async def counters_increment():
 
 # 7.4. Регистрация и вход. Это учебная заглушка: пароль не проверяется
 # и не сохраняется, любой логин считается успешным.
+@app.post("/signup/v1")
 @app.post("/v2/signup")
 @app.post("/v1/signup")
 @app.post("/v2/login")
@@ -304,12 +312,14 @@ async def signup_or_login(request: Request):
     current_user["name"] = name
     log.info("Вход/регистрация: пользователь %s", name)
 
-    response = JSONResponse(
-        {
-            "user": {"id": 1, "name": name, "displayName": name},
-            "isBanned": False,
-        }
-    )
+    user_obj = {"id": 1, "name": name, "displayName": name}
+    if "signup" in request.url.path:
+        # Формат ответа регистрации
+        payload = {"userId": 1, "user": user_obj, "starterPlaceId": 1818}
+    else:
+        # Формат ответа входа
+        payload = {"user": user_obj, "isBanned": False}
+    response = JSONResponse(payload)
     # Тестовая сессионная cookie
     response.set_cookie(
         key=".ROBLOSECURITY",
@@ -410,6 +420,18 @@ async def user_currency():
 @app.get("/v1/presence/users")
 async def presence_users():
     return {"userPresences": []}
+
+
+# ---------------------------------------------------------------------------
+# 9. Валидация полей на экране регистрации (клиент 2021 года)
+# ---------------------------------------------------------------------------
+
+@app.get("/signup/is-username-valid")
+@app.post("/signup/is-username-valid")
+@app.get("/signup/is-password-valid")
+@app.post("/signup/is-password-valid")
+async def signup_field_valid():
+    return {"data": {"IsValid": True, "ErrorCode": 0, "ErrorMessage": ""}}
 
 
 # ---------------------------------------------------------------------------
