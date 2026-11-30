@@ -75,9 +75,17 @@ async def log_requests(request: Request, call_next):
 # 1. Проверка авторизации
 # ---------------------------------------------------------------------------
 
+# Имя последнего пользователя, который вошёл или зарегистрировался.
+# Хранится в памяти процесса (после перезапуска сервера сбрасывается).
+current_user = {"name": None}
+
+
 @app.get("/v1/users/authenticated")
 async def authenticated_user():
-    """Всегда «авторизует» тестового игрока."""
+    """«Авторизует» тестового игрока: последнее введённое имя или Player1."""
+    name = current_user["name"]
+    if name:
+        return {"id": 1, "name": name, "displayName": name}
     return {"id": 1, "name": "Player1", "displayName": "Player 1"}
 
 
@@ -227,6 +235,79 @@ async def supported_locales():
 async def uac_behavior_content(behavior_name: str):
     log.info("Запрошена политика (behavior): %s", behavior_name)
     return {}
+
+
+# ---------------------------------------------------------------------------
+# 7. Регистрация, вход, валидация полей и счётчики
+# ---------------------------------------------------------------------------
+
+# 7.1. Проверка имени пользователя (валидация при вводе)
+@app.get("/v1/usernames/validate")
+@app.post("/v1/usernames/validate")
+@app.get("/UserCheck/checkifinvalidusernameforsignup")
+@app.post("/UserCheck/checkifinvalidusernameforsignup")
+@app.get("/v1/users/validate-username")
+@app.post("/v1/users/validate-username")
+async def validate_username():
+    return {"code": 0, "message": "Username is valid"}
+
+
+# 7.2. Проверка надёжности пароля (валидация при вводе)
+@app.get("/v2/passwords/validate")
+@app.post("/v2/passwords/validate")
+@app.get("/v1/passwords/validate")
+@app.post("/v1/passwords/validate")
+async def validate_password():
+    return {"code": 0, "message": "Password is valid"}
+
+
+# 7.3. Счётчики аналитики: просто отвечаем 200 OK
+@app.get("/v1.1/Counters/Increment/")
+@app.post("/v1.1/Counters/Increment/")
+@app.get("/v1.1/Counters/Increment")
+@app.post("/v1.1/Counters/Increment")
+async def counters_increment():
+    return {"status": "ok"}
+
+
+# 7.4. Регистрация и вход. Это учебная заглушка: пароль не проверяется
+# и не сохраняется, любой логин считается успешным.
+@app.post("/v2/signup")
+@app.post("/v1/signup")
+@app.post("/v2/login")
+@app.post("/v1/login")
+async def signup_or_login(request: Request):
+    # Тело запроса читаем безопасно: оно может быть пустым или не JSON.
+    # Тело (там пароль) намеренно НЕ пишется в логи.
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            body = {}
+    except Exception:
+        body = {}
+
+    # Имя берём из username или cvalue, иначе Player1
+    raw_name = body.get("username") or body.get("cvalue") or "Player1"
+    name = str(raw_name).strip()[:50] or "Player1"
+
+    # Запоминаем имя, чтобы /v1/users/authenticated вернул того же пользователя
+    current_user["name"] = name
+    log.info("Вход/регистрация: пользователь %s", name)
+
+    response = JSONResponse(
+        {
+            "user": {"id": 1, "name": name, "displayName": name},
+            "isBanned": False,
+        }
+    )
+    # Тестовая сессионная cookie
+    response.set_cookie(
+        key=".ROBLOSECURITY",
+        value="test_security_cookie_12345",
+        httponly=True,
+        path="/",
+    )
+    return response
 
 
 # ---------------------------------------------------------------------------
