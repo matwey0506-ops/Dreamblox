@@ -8,15 +8,19 @@
     uvicorn server:app --host 0.0.0.0 --port $PORT
 """
 
+import html
 import json
 import logging
 import os
+import struct
 import time
+import zlib
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import parse_qs
 
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 
 # ---------------------------------------------------------------------------
 # Настройки
@@ -30,6 +34,16 @@ ASSETS_DIR.mkdir(exist_ok=True)  # создаём, если её ещё нет
 # Можно переопределить через переменные окружения на хостинге.
 GAME_HOST = os.getenv("GAME_HOST", "127.0.0.1")
 GAME_PORT = int(os.getenv("GAME_PORT", "53640"))
+
+# Публичный адрес этого сервера для ссылок на иконки (например,
+# https://lon.hs.vc). Если не задан, берётся из заголовка Host запроса.
+PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").rstrip("/")
+
+# Имя пользователя по умолчанию, пока никто не вошёл
+DEFAULT_NAME = "Longgkwami"
+
+# Баланс Robux, одинаковый во всех ответах
+ROBUX_BALANCE = 999999999
 
 # Тестовый CSRF-токен, который сервер добавляет в каждый ответ
 CSRF_TOKEN = "test_csrf_token"
@@ -87,7 +101,7 @@ async def log_requests(request: Request, call_next):
 
 
 # ---------------------------------------------------------------------------
-# 1. Проверка авторизации
+# Общее состояние и вспомогательные функции
 # ---------------------------------------------------------------------------
 
 # Имя последнего пользователя, который вошёл или зарегистрировался.
@@ -95,13 +109,67 @@ async def log_requests(request: Request, call_next):
 current_user = {"name": None}
 
 
+def current_name() -> str:
+    """Имя вошедшего игрока (из памяти) или имя по умолчанию."""
+    return current_user["name"] or DEFAULT_NAME
+
+
+async def read_body(request: Request) -> dict:
+    """
+    Безопасно читает тело запроса: пустое, JSON или form-urlencoded.
+    Возвращает словарь. Тело (там может быть пароль) НЕ пишется в логи.
+    """
+    try:
+        raw = await request.body()
+        text = raw.decode("utf-8", errors="ignore").strip()
+        if not text:
+            return {}
+        try:
+            parsed = json.loads(text)
+            return parsed if isinstance(parsed, dict) else {}
+        except ValueError:
+            # Не JSON — пробуем как form-urlencoded
+            return {k: v[0] for k, v in parse_qs(text).items() if v}
+    except Exception:
+        return {}
+
+
+def parse_ids(request: Request, *names: str) -> list:
+    """
+    Достаёт числовые id из query-параметров с указанными именами.
+    Понимает повторяющиеся параметры (?ids=1&ids=2), списки через запятую
+    (?ids=1,2) и суффикс [] (ids[]=1). Дубликаты убираются, порядок сохраняется.
+    """
+    wanted = {n.lower() for n in names}
+    result = []
+    for key, value in request.query_params.multi_items():
+        if key.lower().replace("[]", "") not in wanted:
+            continue
+        for part in value.split(","):
+            part = part.strip()
+            if part.isdigit() and int(part) not in result:
+                result.append(int(part))
+    return result
+
+
+def public_base(request: Request) -> str:
+    """Публичный адрес сервера для абсолютных ссылок (иконки и т. п.)."""
+    if PUBLIC_BASE_URL:
+        return PUBLIC_BASE_URL
+    host = request.headers.get("host", "localhost")
+    scheme = request.headers.get("x-forwarded-proto") or request.url.scheme
+    return f"{scheme}://{host}"
+
+
+# ---------------------------------------------------------------------------
+# 1. Проверка авторизации
+# ---------------------------------------------------------------------------
+
 @app.get("/v1/users/authenticated")
 async def authenticated_user():
-    """«Авторизует» тестового игрока: последнее введённое имя или Player1."""
-    name = current_user["name"]
-    if name:
-        return {"id": 1, "name": name, "displayName": name}
-    return {"id": 1, "name": "Player1", "displayName": "Player 1"}
+    """«Авторизует» игрока: последнее введённое имя или имя по умолчанию."""
+    name = current_name()
+    return {"id": 1, "name": name, "displayName": name}
 
 
 # ---------------------------------------------------------------------------
@@ -293,29 +361,14 @@ async def counters_increment():
 @app.post("/v2/login")
 @app.post("/v1/login")
 async def signup_or_login(request: Request):
-    # Тело запроса читаем безопасно: оно может быть пустым, JSON или
-    # form-urlencoded (username=...&password=...). Принимаем любые поля.
-    # Тело (там пароль) намеренно НЕ пишется в логи.
-    body = {}
-    try:
-        raw = await request.body()
-        text = raw.decode("utf-8", errors="ignore").strip()
-        if text:
-            try:
-                parsed = json.loads(text)
-                if isinstance(parsed, dict):
-                    body = parsed
-            except ValueError:
-                # Не JSON — пробуем как form-urlencoded
-                body = {k: v[0] for k, v in parse_qs(text).items() if v}
-    except Exception:
-        body = {}
+    # Принимаем любые поля (username, cvalue, password, ctype и т. д.)
+    body = await read_body(request)
 
-    # Имя берём из username или cvalue, иначе Player1
-    raw_name = body.get("username") or body.get("cvalue") or "Player1"
-    name = str(raw_name).strip()[:50] or "Player1"
+    # Имя берём из username или cvalue, иначе остаётся прежнее / по умолчанию
+    raw_name = body.get("username") or body.get("cvalue") or current_name()
+    name = str(raw_name).strip()[:50] or DEFAULT_NAME
 
-    # Запоминаем имя, чтобы /v1/users/authenticated вернул того же пользователя
+    # Запоминаем имя, чтобы остальные маршруты вернули того же пользователя
     current_user["name"] = name
     log.info("Вход/регистрация: пользователь %s", name)
 
@@ -343,13 +396,8 @@ async def signup_or_login(request: Request):
 
 
 # ---------------------------------------------------------------------------
-# 8. Локализация, профиль и начальные данные главного меню
+# 8. Локализация и профиль
 # ---------------------------------------------------------------------------
-
-def current_name() -> str:
-    """Имя вошедшего игрока (из памяти) или Player1 по умолчанию."""
-    return current_user["name"] or "Player1"
-
 
 # 8.1. Список поддерживаемых локалей
 @app.get("/v1/locales/user-localization-locus-supported-locales")
@@ -401,7 +449,7 @@ async def mobile_userinfo():
     return {
         "UserID": 1,
         "UserName": current_name(),
-        "RobuxBalance": 1000,
+        "RobuxBalance": ROBUX_BALANCE,
         "TicketsBalance": 0,
         "IsAnyBuildersClubMember": False,
         "ThumbnailUrl": "",
@@ -418,31 +466,24 @@ async def my_account_json():
         "IsEmailVerified": True,
         "AgeBracket": 0,
         "UserAbove13": True,
-        # Доп. поля из прежней версии, на случай если клиент их читает
+        # Доп. поля на случай, если клиент их читает
         "UserID": 1,
         "UserName": name,
-        "RobuxBalance": 1000,
+        "RobuxBalance": ROBUX_BALANCE,
         "TicketsBalance": 0,
         "IsAnyBuildersClubMember": False,
         "ThumbnailUrl": "",
     }
 
 
-# 8.3. Данные главного меню: пустые, но валидные списки
-@app.get("/v1/games/sorts")
-@app.get("/games/list-json")
-async def games_sorts():
-    return {"sorts": [], "games": []}
-
-
-# 8.4. Баланс валюты
+# 8.3. Баланс валюты
 @app.get("/v1/users/1/currency")
 @app.get("/economy/v1/users/1/currency")
 async def user_currency():
-    return {"robux": 1000}
+    return {"robux": ROBUX_BALANCE}
 
 
-# 8.5. Присутствие (онлайн-статус) пользователей
+# 8.4. Присутствие (онлайн-статус) пользователей
 @app.post("/v1/presence/users")
 @app.get("/v1/presence/users")
 async def presence_users():
@@ -500,13 +541,13 @@ async def description():
 
 
 # ---------------------------------------------------------------------------
-# 11. Полный профиль игрока и права управления
+# 11. Профиль администратора и права управления
 # ---------------------------------------------------------------------------
 
 @app.get("/users/account-info")
 @app.get("/v1/users/account-info")
 async def users_account_info():
-    name = current_name()  # имя текущего игрока из памяти или Player1
+    name = current_name()
     return {
         "UserId": 1,
         "Username": name,
@@ -517,7 +558,7 @@ async def users_account_info():
         # Тестовые «админские» роли для пользователя с id = 1
         "Roles": ["Soothsayer", "Administrator"],
         "MembershipType": 4,
-        "RobuxBalance": 999999999,
+        "RobuxBalance": ROBUX_BALANCE,
         "NotificationCount": 0,
         "EmailNotificationEnabled": False,
         "PasswordNotificationEnabled": False,
@@ -530,6 +571,548 @@ async def can_manage_asset(user_id: str, asset_id: str):
     if user_id == "1":
         return {"Success": True, "CanManage": True}
     return {"Success": True, "CanManage": False}
+
+
+# ---------------------------------------------------------------------------
+# 12. Витрина игр и активная кнопка Play
+# ---------------------------------------------------------------------------
+
+# Каталог игр (плейсов). universeId совпадает с placeId для простоты.
+GAMES = {
+    1818: {
+        "name": "Classic Crossroads",
+        "description": "Классическая карта-перекрёсток.",
+        "playerCount": 12,
+        "upVotes": 150,
+    },
+    1819: {
+        "name": "DreamBlox Obby",
+        "description": "Полоса препятствий DreamBlox.",
+        "playerCount": 5,
+        "upVotes": 95,
+    },
+}
+
+
+def game_entry(place_id: int) -> dict:
+    """Данные игры; для неизвестного id возвращаем заглушку, чтобы Play работал."""
+    return GAMES.get(place_id) or {
+        "name": f"Place {place_id}",
+        "description": "",
+        "playerCount": 0,
+        "upVotes": 0,
+    }
+
+
+def popular_sort() -> dict:
+    """Единственная категория витрины: «Популярные»."""
+    return {
+        "token": "popular_sort_token",
+        "name": "Popular",
+        "displayName": "Популярные",
+        "gameSetTypeId": 23,
+        "gameSetTargetId": 1,
+        "timeOptionsAvailable": False,
+        "genreOptionsAvailable": False,
+        "numberOfRows": 1,
+        "numberOfGames": len(GAMES),
+        "isDefaultSort": True,
+        "contextUniverseId": None,
+        "contextCountryRegionId": 0,
+        "tokenExpiryInSeconds": 3600,
+    }
+
+
+def game_list_item(place_id: int) -> dict:
+    """Карточка игры для списков витрины."""
+    g = game_entry(place_id)
+    return {
+        "creatorId": 1,
+        "creatorName": current_name(),
+        "creatorType": "User",
+        "creatorHasVerifiedBadge": False,
+        "totalUpVotes": g["upVotes"],
+        "totalDownVotes": 0,
+        "universeId": place_id,
+        "name": g["name"],
+        "placeId": place_id,
+        "playerCount": g["playerCount"],
+        "imageToken": f"T_{place_id}",
+        "isSponsored": False,
+        "nativeAdData": "",
+        "price": None,
+        "analyticsIdentifier": None,
+        "gameDescription": g["description"],
+        "genre": "All",
+        "minimumAge": 0,
+    }
+
+
+def place_details(place_id: int) -> dict:
+    """Детали плейса: всегда доступен для запуска (isPlayable = true)."""
+    g = game_entry(place_id)
+    return {
+        "placeId": place_id,
+        "name": g["name"],
+        "description": g["description"],
+        "sourceName": g["name"],
+        "sourceDescription": g["description"],
+        "builder": current_name(),
+        "builderId": 1,
+        "hasVerifiedBadge": False,
+        "isPlayable": True,
+        "reasonProhibited": "None",
+        "universeId": place_id,
+        "universeRootPlaceId": place_id,
+        "price": 0,
+        "imageToken": f"T_{place_id}",
+    }
+
+
+def universe_details(universe_id: int) -> dict:
+    """Детали вселенной для GET /v1/games?universeIds=..."""
+    g = game_entry(universe_id)
+    return {
+        "id": universe_id,
+        "rootPlaceId": universe_id,
+        "name": g["name"],
+        "description": g["description"],
+        "creator": {
+            "id": 1,
+            "name": current_name(),
+            "type": "User",
+            "hasVerifiedBadge": False,
+        },
+        "price": 0,
+        "playing": g["playerCount"],
+        "visits": 1000,
+        "maxPlayers": 50,
+        "created": "2021-01-01T00:00:00Z",
+        "updated": "2021-01-01T00:00:00Z",
+        "genre": "All",
+        "isAllGenre": True,
+        "favoritedCount": 0,
+        "isPlayable": True,
+        "reasonProhibited": "None",
+    }
+
+
+# 12.1. Категории витрины
+@app.get("/v1/games/sorts")
+async def games_sorts():
+    return {
+        "sorts": [popular_sort()],
+        "timeFilters": [],
+        "genreFilters": [],
+        "gameFilters": [],
+        # Список игр на случай, если старый клиент ищет его в этом же ответе
+        "games": [game_list_item(i) for i in GAMES],
+    }
+
+
+# 12.2. Список игр
+@app.get("/v1/games/list")
+@app.get("/games/list-json")
+async def games_list():
+    return {
+        "games": [game_list_item(i) for i in GAMES],
+        "sorts": [popular_sort()],
+        "suggestedKeyword": None,
+        "correctedKeyword": None,
+        "filteringKeyword": None,
+    }
+
+
+# 12.3. Детали плейсов (по placeIds)
+@app.get("/v1/games/multiget-place-details")
+async def multiget_place_details(request: Request):
+    ids = parse_ids(request, "placeIds") or list(GAMES)
+    return [place_details(i) for i in ids]
+
+
+# 12.4. Детали игр (по universeIds или placeIds)
+@app.get("/v1/games")
+async def games_details(request: Request):
+    ids = parse_ids(request, "universeIds", "placeIds") or list(GAMES)
+    return {"data": [universe_details(i) for i in ids]}
+
+
+# 12.5. Рекомендации
+@app.get("/v1/games/recommendations/game/{universe_id}")
+async def game_recommendations(universe_id: str):
+    return {
+        "games": [game_list_item(i) for i in GAMES],
+        "nextPageToken": None,
+    }
+
+
+@app.get("/omni-recommendations")
+@app.post("/omni-recommendations")
+async def omni_recommendations():
+    return {
+        "requestId": "test-request-id",
+        "sorts": [
+            {
+                "topicId": 1,
+                "topic": "Популярные",
+                "treatmentType": "Carousel",
+                "recommendationList": [
+                    {"contentType": "Game", "contentId": i} for i in GAMES
+                ],
+            }
+        ],
+        "contentMetadata": {
+            "Game": {
+                str(i): {
+                    "rootPlaceId": i,
+                    "name": game_entry(i)["name"],
+                    "playerCount": game_entry(i)["playerCount"],
+                    "totalUpVotes": game_entry(i)["upVotes"],
+                    "totalDownVotes": 0,
+                    "minimumAge": 0,
+                }
+                for i in GAMES
+            }
+        },
+        "nextPageToken": None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 13. Иконки (Thumbnails) и генератор PNG
+# ---------------------------------------------------------------------------
+
+@app.get("/v1/games/icons")
+@app.get("/v1/games/multiget/thumbnails")
+@app.get("/v1/users/avatar-headshot")
+@app.get("/v1/users/avatar")
+@app.get("/v1/assets/thumbnails")
+async def thumbnails(request: Request):
+    """Для любых targetIds / universeIds / userIds / assetIds отдаёт ссылки на иконки."""
+    ids = parse_ids(request, "targetIds", "universeIds", "userIds", "assetIds")
+    base = public_base(request)
+    return {
+        "data": [
+            {
+                "targetId": i,
+                "state": "Completed",
+                "imageUrl": f"{base}/game-icon/{i}.png",
+            }
+            for i in ids
+        ]
+    }
+
+
+def _png_chunk(tag: bytes, data: bytes) -> bytes:
+    """Один блок PNG: длина + тип + данные + CRC."""
+    return (
+        struct.pack(">I", len(data))
+        + tag
+        + data
+        + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    )
+
+
+@lru_cache(maxsize=256)
+def make_png(seed: int, size: int = 128) -> bytes:
+    """
+    Генерирует цветной квадратный PNG (диагональный градиент), цвет зависит
+    от seed. Только встроенные zlib и struct, без сторонних библиотек.
+    """
+    base = (
+        (seed * 67 + 40) % 180 + 40,
+        (seed * 131 + 90) % 180 + 40,
+        (seed * 197 + 140) % 180 + 40,
+    )
+    rows = bytearray()
+    for y in range(size):
+        rows.append(0)  # фильтр строки: None
+        for x in range(size):
+            k = 1.0 - 0.45 * (x + y) / (2 * size)  # затемнение к углу
+            rows += bytes((int(base[0] * k), int(base[1] * k), int(base[2] * k)))
+
+    header = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)  # 8 бит, RGB
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", header)
+        + _png_chunk(b"IDAT", zlib.compress(bytes(rows), 9))
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+@app.get("/game-icon/{target_id}.png")
+async def game_icon(target_id: str):
+    seed = int(target_id) if target_id.isdigit() else zlib.crc32(target_id.encode())
+    return Response(
+        content=make_png(seed),
+        media_type="image/png",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+# ---------------------------------------------------------------------------
+# 14. Каталог аксессуаров, покупка и редактор аватара
+# ---------------------------------------------------------------------------
+
+# Стартовые аксессуары (assetType 8 = Hat)
+CATALOG_ITEMS = [
+    {"id": 1001, "name": "Admin Crown", "assetType": 8, "price": 0,
+     "description": "Корона администратора."},
+    {"id": 1002, "name": "Dominus Empyreus", "assetType": 8, "price": 0,
+     "description": "Легендарный головной убор."},
+    {"id": 1003, "name": "Valkyrie Helm", "assetType": 8, "price": 0,
+     "description": "Шлем валькирии."},
+]
+
+# Инвентарь пользователя и список надетых вещей (в памяти процесса)
+user_inventory = [1001, 1002, 1003]
+wearing_assets = []
+
+ASSET_TYPE_NAMES = {8: "Hat"}
+
+
+def catalog_item(item_id: int) -> dict:
+    """Товар из каталога; для неизвестного id возвращаем заглушку."""
+    for item in CATALOG_ITEMS:
+        if item["id"] == item_id:
+            return item
+    return {"id": item_id, "name": f"Item {item_id}", "assetType": 8,
+            "price": 0, "description": ""}
+
+
+# 14.1. Поиск по каталогу (новый формат)
+@app.get("/v1/search/items")
+async def search_items():
+    name = current_name()
+    return {
+        "keyword": None,
+        "previousPageCursor": None,
+        "nextPageCursor": None,
+        "data": [
+            {
+                "id": it["id"],
+                "itemType": "Asset",
+                "assetType": it["assetType"],
+                "name": it["name"],
+                "description": it["description"],
+                "productId": it["id"],
+                "price": it["price"],
+                "creatorTargetId": 1,
+                "creatorName": name,
+                "creatorType": "User",
+                "hasVerifiedBadge": False,
+                "favoriteCount": 0,
+                "purchaseCount": 0,
+                "itemStatus": [],
+                "itemRestrictions": [],
+            }
+            for it in CATALOG_ITEMS
+        ],
+    }
+
+
+# 14.2. Каталог (старый формат)
+@app.get("/catalog/json")
+async def catalog_json():
+    name = current_name()
+    return [
+        {
+            "AssetId": it["id"],
+            "ProductId": it["id"],
+            "Name": it["name"],
+            "Description": it["description"],
+            "AssetTypeId": it["assetType"],
+            "Price": it["price"],
+            "PriceInRobux": it["price"],
+            "Creator": name,
+            "CreatorTargetId": 1,
+            "IsForSale": True,
+            "IsNew": False,
+            "Sales": 0,
+            "FavoritedCount": 0,
+        }
+        for it in CATALOG_ITEMS
+    ]
+
+
+# 14.3. Покупка: добавляем товар в инвентарь
+@app.post("/v1/purchases/products/{product_id}")
+async def purchase_product(product_id: int):
+    if product_id not in user_inventory:
+        user_inventory.append(product_id)
+    log.info("Покупка: товар %s, инвентарь: %s", product_id, user_inventory)
+    return {"purchased": True, "reason": "Success", "productId": product_id}
+
+
+# 14.4. Инвентарь пользователя
+@app.get("/v1/users/{user_id}/inventory")
+async def user_inventory_list(user_id: str):
+    data = []
+    for item_id in user_inventory:
+        it = catalog_item(item_id)
+        data.append(
+            {
+                "id": item_id,
+                "assetId": item_id,
+                "name": it["name"],
+                "assetType": it["assetType"],
+                "assetTypeId": it["assetType"],
+                "created": "2021-01-01T00:00:00Z",
+            }
+        )
+    return {"previousPageCursor": None, "nextPageCursor": None, "data": data}
+
+
+# 14.5. Надеть вещи (список assetIds целиком заменяет текущий)
+@app.post("/v1/avatar/set-wearing-assets")
+async def set_wearing_assets(request: Request):
+    body = await read_body(request)
+    raw_ids = body.get("assetIds", [])
+    ids = []
+    if isinstance(raw_ids, list):
+        for value in raw_ids:
+            try:
+                ids.append(int(value))
+            except (TypeError, ValueError):
+                continue
+    wearing_assets[:] = ids
+    log.info("Надето: %s", wearing_assets)
+    return {"success": True}
+
+
+# 14.6. Аватар
+@app.get("/v1/avatar")
+@app.get("/v1/users/{user_id}/avatar")
+async def avatar(user_id: str = "1"):
+    return {
+        "scales": {
+            "height": 1,
+            "width": 1,
+            "head": 1,
+            "depth": 1,
+            "proportion": 0,
+            "bodyType": 0,
+        },
+        "playerAvatarType": "R6",
+        "bodyColors": {
+            "headColorId": 194,
+            "torsoColorId": 194,
+            "rightArmColorId": 194,
+            "leftArmColorId": 194,
+            "rightLegColorId": 194,
+            "leftLegColorId": 194,
+        },
+        "assets": [
+            {
+                "id": item_id,
+                "name": catalog_item(item_id)["name"],
+                "assetType": {
+                    "id": catalog_item(item_id)["assetType"],
+                    "name": ASSET_TYPE_NAMES.get(catalog_item(item_id)["assetType"], "Asset"),
+                },
+            }
+            for item_id in wearing_assets
+        ],
+        "defaultShirtApplied": True,
+        "defaultPantsApplied": True,
+        "emotes": [],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 15. Встроенные веб-страницы для вкладок WebView
+# ---------------------------------------------------------------------------
+
+PAGE_CSS = """
+:root { color-scheme: light dark; --bg: #f4f5f7; --fg: #1b1d21; --card: #ffffff;
+        --muted: #6b7280; --accent: #2563eb; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #15171a; --fg: #eceef1; --card: #1f2227; --muted: #9aa1ab; --accent: #4f8cff; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; padding: 16px; background: var(--bg); color: var(--fg);
+       font-family: -apple-system, "Segoe UI", Roboto, Arial, sans-serif; }
+h1 { font-size: 20px; margin: 0 0 16px; }
+.empty { color: var(--muted); text-align: center; padding: 48px 16px; font-size: 16px; }
+.grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
+.card { background: var(--card); border-radius: 12px; padding: 12px; text-align: center; }
+.card img { width: 100%; aspect-ratio: 1 / 1; border-radius: 8px; object-fit: cover; }
+.name { font-weight: 600; margin: 8px 0 2px; font-size: 14px; }
+.price { color: var(--muted); font-size: 13px; margin-bottom: 8px; }
+button { width: 100%; padding: 10px; border: 0; border-radius: 8px;
+         background: var(--accent); color: #fff; font-size: 15px; font-weight: 600; }
+"""
+
+
+def html_page(title: str, body: str, script: str = "") -> HTMLResponse:
+    """Оборачивает содержимое в мобильную HTML-страницу."""
+    script_tag = f"<script>{script}</script>" if script else ""
+    page = (
+        '<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f"<title>{html.escape(title)}</title><style>{PAGE_CSS}</style></head>"
+        f"<body>{body}{script_tag}</body></html>"
+    )
+    return HTMLResponse(page)
+
+
+@app.get("/users/friends")
+async def page_friends():
+    return html_page(
+        "Друзья DreamBlox",
+        "<h1>Друзья DreamBlox</h1><div class='empty'>Список друзей пока пуст</div>",
+    )
+
+
+@app.get("/notificationstream/embedded")
+async def page_notifications():
+    return html_page(
+        "Уведомления DreamBlox",
+        "<h1>Уведомления DreamBlox</h1><div class='empty'>Новых уведомлений нет</div>",
+    )
+
+
+# JS для витрины: кнопка «Надеть» / «Снять» отправляет POST на set-wearing-assets
+CATALOG_JS = """
+var worn = __WORN__;
+function render(btn) {
+  var id = Number(btn.dataset.id);
+  btn.textContent = worn.indexOf(id) >= 0 ? "Снять" : "Надеть";
+}
+document.querySelectorAll("button[data-id]").forEach(function (btn) {
+  render(btn);
+  btn.addEventListener("click", function () {
+    var id = Number(btn.dataset.id);
+    var i = worn.indexOf(id);
+    if (i >= 0) { worn.splice(i, 1); } else { worn.push(id); }
+    fetch("/v1/avatar/set-wearing-assets", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ assetIds: worn })
+    }).then(function () {
+      document.querySelectorAll("button[data-id]").forEach(render);
+    }).catch(function () {});
+  });
+});
+"""
+
+
+@app.get("/catalog")
+async def page_catalog():
+    cards = []
+    for it in CATALOG_ITEMS:
+        price = "Бесплатно" if it["price"] == 0 else f"{it['price']} R$"
+        cards.append(
+            "<div class='card'>"
+            f"<img src='/game-icon/{it['id']}.png' alt=''>"
+            f"<div class='name'>{html.escape(it['name'])}</div>"
+            f"<div class='price'>{price}</div>"
+            f"<button data-id='{it['id']}'>Надеть</button>"
+            "</div>"
+        )
+    body = "<h1>Каталог DreamBlox</h1><div class='grid'>" + "".join(cards) + "</div>"
+    script = CATALOG_JS.replace("__WORN__", json.dumps(wearing_assets))
+    return html_page("Каталог DreamBlox", body, script)
 
 
 # ---------------------------------------------------------------------------
