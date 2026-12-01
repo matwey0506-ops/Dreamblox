@@ -1115,6 +1115,91 @@ async def page_catalog():
     return html_page("Каталог DreamBlox", body, script)
 
 
+# Дополнительные стили для страниц баланса, условий и аккаунта
+EXTRA_CSS = """
+.panel { background: var(--card); border-radius: 12px; padding: 16px; margin-bottom: 12px; }
+.big { font-size: 28px; font-weight: 700; margin: 4px 0; word-break: break-word; }
+.muted { color: var(--muted); font-size: 14px; line-height: 1.5; }
+.row { display: flex; justify-content: space-between; gap: 12px; padding: 12px 0;
+       border-bottom: 1px solid rgba(128, 128, 128, 0.25); }
+.row:last-child { border-bottom: 0; }
+.row span:first-child { color: var(--muted); }
+.row span:last-child { font-weight: 600; text-align: right; }
+ol { padding-left: 20px; margin: 0; line-height: 1.6; }
+li { margin-bottom: 8px; }
+"""
+
+
+def styled_page(title: str, body: str, script: str = "") -> HTMLResponse:
+    """Мобильная страница с базовыми и дополнительными стилями."""
+    script_tag = f"<script>{script}</script>" if script else ""
+    page = (
+        '<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f"<title>{html.escape(title)}</title>"
+        f"<style>{PAGE_CSS}{EXTRA_CSS}</style></head>"
+        f"<body>{body}{script_tag}</body></html>"
+    )
+    return HTMLResponse(page)
+
+
+# JS страницы баланса: кнопка увеличивает отображаемое число (только на экране)
+ROBUX_JS = """
+var balance = __BALANCE__;
+var out = document.getElementById("balance");
+document.getElementById("topup").addEventListener("click", function () {
+  balance += 1000;
+  out.textContent = balance.toLocaleString("en-US");
+});
+"""
+
+
+@app.get("/upgrades/robux")
+async def page_robux():
+    body = (
+        "<h1>Баланс DreamBlox</h1>"
+        "<div class='panel'>"
+        f"<div class='big'><span id='balance'>{ROBUX_BALANCE:,}</span> Robux</div>"
+        "<div class='muted'>Режим разработчика / Администратор</div>"
+        "</div>"
+        "<button id='topup'>Пополнить +1000</button>"
+    )
+    script = ROBUX_JS.replace("__BALANCE__", str(ROBUX_BALANCE))
+    return styled_page("Баланс DreamBlox", body, script)
+
+
+@app.get("/info/terms")
+async def page_terms():
+    body = (
+        "<h1>Условия использования DreamBlox</h1>"
+        "<div class='panel'><ol>"
+        "<li>DreamBlox — учебный проект и песочница, а не коммерческий сервис.</li>"
+        "<li>Проект не связан с какими-либо официальными платформами и не "
+        "претендует на их бренды.</li>"
+        "<li>Относитесь к другим игрокам с уважением: без оскорблений и травли.</li>"
+        "<li>Не используйте проект для мошенничества и не вводите здесь "
+        "настоящие пароли от других сервисов.</li>"
+        "<li>Данные аккаунтов и балансы тестовые и могут быть сброшены в любой момент.</li>"
+        "<li>Сервис работает «как есть», без гарантий доступности.</li>"
+        "</ol></div>"
+    )
+    return styled_page("Условия использования DreamBlox", body)
+
+
+@app.get("/my/account")
+async def page_account():
+    name = html.escape(current_name())
+    body = (
+        "<h1>Настройки аккаунта</h1>"
+        "<div class='panel'>"
+        f"<div class='row'><span>Ник</span><span>{name}</span></div>"
+        "<div class='row'><span>ID</span><span>1</span></div>"
+        "<div class='row'><span>Статус</span><span>Администратор DreamBlox</span></div>"
+        "</div>"
+    )
+    return styled_page("Настройки аккаунта", body)
+
+
 # ---------------------------------------------------------------------------
 # Служебные маршруты
 # ---------------------------------------------------------------------------
