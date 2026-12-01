@@ -854,21 +854,74 @@ async def game_icon(target_id: str):
 # 14. Каталог аксессуаров, покупка и редактор аватара
 # ---------------------------------------------------------------------------
 
-# Стартовые аксессуары (assetType 8 = Hat)
-CATALOG_ITEMS = [
-    {"id": 1001, "name": "Admin Crown", "assetType": 8, "price": 0,
-     "description": "Корона администратора."},
-    {"id": 1002, "name": "Dominus Empyreus", "assetType": 8, "price": 0,
-     "description": "Легендарный головной убор."},
-    {"id": 1003, "name": "Valkyrie Helm", "assetType": 8, "price": 0,
-     "description": "Шлем валькирии."},
+# Типы ассетов (числа как в каталоге 2021 года)
+ASSET_TYPE_NAMES = {
+    2: "T-Shirt", 8: "Hat", 11: "Shirt", 12: "Pants", 17: "Head", 18: "Face",
+    27: "Torso", 28: "RightArm", 29: "LeftArm", 30: "LeftLeg", 31: "RightLeg",
+}
+
+# Русские подписи типов (для веб-витрины)
+ASSET_TYPE_RU = {
+    2: "Футболка", 8: "Аксессуар", 11: "Рубашка", 12: "Штаны", 17: "Голова",
+    18: "Лицо", 27: "Торс", 28: "Правая рука", 29: "Левая рука",
+    30: "Левая нога", 31: "Правая нога",
+}
+
+# Категории витрины: аксессуары, одежда, части тела
+ASSET_CATEGORIES = {
+    8: "accessories",
+    2: "clothing", 11: "clothing", 12: "clothing",
+    17: "body", 18: "body", 27: "body", 28: "body", 29: "body",
+    30: "body", 31: "body",
+}
+
+# Типы, где можно носить только одну вещь (новая заменяет старую)
+SINGLE_SLOT_TYPES = [2, 11, 12, 17, 18, 27, 28, 29, 30, 31]
+
+# Стартовый набор: (id, название, assetType, описание). Всё бесплатно.
+_ITEM_DEFS = [
+    # Аксессуары (Hat)
+    (1001, "Admin Crown", 8, "Корона администратора."),
+    (1002, "Dominus Empyreus", 8, "Легендарный головной убор."),
+    (1003, "Valkyrie Helm", 8, "Шлем валькирии."),
+    (1004, "Classic Cap", 8, "Простая кепка."),
+    (1005, "Top Hat", 8, "Классический цилиндр."),
+    (1006, "Cowboy Hat", 8, "Ковбойская шляпа."),
+    # Рубашки
+    (2001, "Basic Blue Shirt", 11, "Простая синяя рубашка."),
+    (2002, "Red Hoodie", 11, "Красная толстовка."),
+    (2003, "Green Jacket", 11, "Зелёная куртка."),
+    # Штаны
+    (2101, "Basic Jeans", 12, "Обычные джинсы."),
+    (2102, "Black Pants", 12, "Чёрные штаны."),
+    (2103, "Khaki Shorts", 12, "Шорты цвета хаки."),
+    # Футболки
+    (2201, "DreamBlox Tee", 2, "Фирменная футболка DreamBlox."),
+    (2202, "Smile Tee", 2, "Футболка со смайлом."),
+    # Лица
+    (3001, "Smile", 18, "Классическая улыбка."),
+    (3002, "Cool Face", 18, "Крутое лицо."),
+    (3003, "Surprised", 18, "Удивлённое лицо."),
+    # Части тела
+    (4001, "Classic Head", 17, "Классическая голова."),
+    (4002, "Round Head", 17, "Круглая голова."),
+    (4101, "Classic Torso", 27, "Классический торс."),
+    (4102, "Broad Torso", 27, "Широкий торс."),
+    (4201, "Classic Right Arm", 28, "Классическая правая рука."),
+    (4202, "Classic Left Arm", 29, "Классическая левая рука."),
+    (4301, "Classic Left Leg", 30, "Классическая левая нога."),
+    (4302, "Classic Right Leg", 31, "Классическая правая нога."),
 ]
 
-# Инвентарь пользователя и список надетых вещей (в памяти процесса)
-user_inventory = [1001, 1002, 1003]
-wearing_assets = []
+CATALOG_ITEMS = [
+    {"id": i, "name": n, "assetType": t, "price": 0, "description": d}
+    for i, n, t, d in _ITEM_DEFS
+]
 
-ASSET_TYPE_NAMES = {8: "Hat"}
+# Инвентарь пользователя (все стартовые вещи бесплатны и уже в нём)
+# и список надетых вещей (в памяти процесса)
+user_inventory = [it["id"] for it in CATALOG_ITEMS]
+wearing_assets = []
 
 
 def catalog_item(item_id: int) -> dict:
@@ -980,43 +1033,97 @@ async def set_wearing_assets(request: Request):
     return {"success": True}
 
 
+# Текущее состояние аватара (в памяти процесса)
+avatar_state = {
+    "playerAvatarType": "R6",
+    "scales": {
+        "height": 1, "width": 1, "head": 1, "depth": 1,
+        "proportion": 0, "bodyType": 0,
+    },
+    "bodyColors": {
+        "headColorId": 194, "torsoColorId": 194,
+        "rightArmColorId": 194, "leftArmColorId": 194,
+        "rightLegColorId": 194, "leftLegColorId": 194,
+    },
+}
+
+
 # 14.6. Аватар
 @app.get("/v1/avatar")
 @app.get("/v1/users/{user_id}/avatar")
 async def avatar(user_id: str = "1"):
-    return {
-        "scales": {
-            "height": 1,
-            "width": 1,
-            "head": 1,
-            "depth": 1,
-            "proportion": 0,
-            "bodyType": 0,
-        },
-        "playerAvatarType": "R6",
-        "bodyColors": {
-            "headColorId": 194,
-            "torsoColorId": 194,
-            "rightArmColorId": 194,
-            "leftArmColorId": 194,
-            "rightLegColorId": 194,
-            "leftLegColorId": 194,
-        },
-        "assets": [
+    assets = []
+    for item_id in wearing_assets:
+        it = catalog_item(item_id)
+        assets.append(
             {
                 "id": item_id,
-                "name": catalog_item(item_id)["name"],
+                "name": it["name"],
                 "assetType": {
-                    "id": catalog_item(item_id)["assetType"],
-                    "name": ASSET_TYPE_NAMES.get(catalog_item(item_id)["assetType"], "Asset"),
+                    "id": it["assetType"],
+                    "name": ASSET_TYPE_NAMES.get(it["assetType"], "Asset"),
                 },
             }
-            for item_id in wearing_assets
-        ],
-        "defaultShirtApplied": True,
-        "defaultPantsApplied": True,
+        )
+    return {
+        "scales": dict(avatar_state["scales"]),
+        "playerAvatarType": avatar_state["playerAvatarType"],
+        "bodyColors": dict(avatar_state["bodyColors"]),
+        "assets": assets,
+        "defaultShirtApplied": not any(
+            catalog_item(i)["assetType"] == 11 for i in wearing_assets
+        ),
+        "defaultPantsApplied": not any(
+            catalog_item(i)["assetType"] == 12 for i in wearing_assets
+        ),
         "emotes": [],
     }
+
+
+# 14.7. Цвета тела (цвет кожи): принимаем любые из шести ключей
+@app.post("/v1/avatar/set-body-colors")
+async def set_body_colors(request: Request):
+    body = await read_body(request)
+    for key in avatar_state["bodyColors"]:
+        try:
+            avatar_state["bodyColors"][key] = int(body[key])
+        except (KeyError, TypeError, ValueError):
+            continue
+    return {"success": True}
+
+
+# 14.8. Тип аватара: R6 или R15
+@app.post("/v1/avatar/set-player-avatar-type")
+async def set_player_avatar_type(request: Request):
+    body = await read_body(request)
+    value = str(body.get("playerAvatarType", "")).upper()
+    if value in ("R6", "R15"):
+        avatar_state["playerAvatarType"] = value
+        return {"success": True}
+    return {"success": False}
+
+
+# 14.9. Пропорции тела
+@app.post("/v1/avatar/set-scales")
+async def set_scales(request: Request):
+    body = await read_body(request)
+    for key in avatar_state["scales"]:
+        try:
+            avatar_state["scales"][key] = float(body[key])
+        except (KeyError, TypeError, ValueError):
+            continue
+    return {"success": True}
+
+
+# 14.10. Перерисовка миниатюры и список надетого
+@app.post("/v1/avatar/redraw-thumbnail")
+async def redraw_thumbnail():
+    return {"success": True}
+
+
+@app.get("/v1/users/{user_id}/currently-wearing")
+async def currently_wearing(user_id: str):
+    return {"assetIds": list(wearing_assets)}
 
 
 # ---------------------------------------------------------------------------
@@ -1072,47 +1179,150 @@ async def page_notifications():
     )
 
 
-# JS для витрины: кнопка «Надеть» / «Снять» отправляет POST на set-wearing-assets
+# Цвета тела для витрины: (id цвета, hex)
+BODY_COLOR_PALETTE = [
+    (1, "#F2F3F3"), (5, "#D7C59A"), (18, "#CC8E69"), (125, "#EAB892"),
+    (217, "#7C5C46"), (26, "#1B2A35"), (194, "#A3A2A5"), (21, "#C4281C"),
+    (23, "#0D69AC"), (24, "#F5CD30"), (28, "#287F47"), (105, "#E29B40"),
+]
+
+CATALOG_CATEGORIES = [
+    ("all", "Все"), ("accessories", "Аксессуары"),
+    ("clothing", "Одежда"), ("body", "Тело"),
+]
+
+CATALOG_CSS = """
+h2 { font-size: 15px; margin: 16px 0 8px; color: var(--muted); font-weight: 600; }
+.row-scroll { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 4px; }
+.chip { width: auto; padding: 8px 14px; background: var(--card); color: var(--fg);
+        font-size: 14px; white-space: nowrap; }
+.chip.active { background: var(--accent); color: #fff; }
+.swatch { width: 36px; height: 36px; padding: 0; border-radius: 50%;
+          flex: 0 0 auto; border: 2px solid rgba(128, 128, 128, 0.4); }
+.swatch.selected { outline: 3px solid var(--accent); outline-offset: 2px; }
+.grid { margin-top: 12px; }
+"""
+
+# JS витрины: надеть/снять, фильтр по категориям, выбор цвета тела
 CATALOG_JS = """
 var worn = __WORN__;
-function render(btn) {
-  var id = Number(btn.dataset.id);
-  btn.textContent = worn.indexOf(id) >= 0 ? "Снять" : "Надеть";
+var single = __SINGLE__;
+var wearBtns = Array.prototype.slice.call(document.querySelectorAll("button.wear"));
+var typeOf = {};
+wearBtns.forEach(function (b) { typeOf[b.dataset.id] = Number(b.dataset.type); });
+
+function post(url, data) {
+  return fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(data)
+  }).catch(function () {});
 }
-document.querySelectorAll("button[data-id]").forEach(function (btn) {
-  render(btn);
-  btn.addEventListener("click", function () {
-    var id = Number(btn.dataset.id);
+
+function refresh() {
+  wearBtns.forEach(function (b) {
+    b.textContent = worn.indexOf(Number(b.dataset.id)) >= 0 ? "Снять" : "Надеть";
+  });
+}
+
+wearBtns.forEach(function (b) {
+  b.addEventListener("click", function () {
+    var id = Number(b.dataset.id);
+    var type = Number(b.dataset.type);
     var i = worn.indexOf(id);
-    if (i >= 0) { worn.splice(i, 1); } else { worn.push(id); }
-    fetch("/v1/avatar/set-wearing-assets", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ assetIds: worn })
-    }).then(function () {
-      document.querySelectorAll("button[data-id]").forEach(render);
-    }).catch(function () {});
+    if (i >= 0) {
+      worn.splice(i, 1);
+    } else {
+      if (single.indexOf(type) >= 0) {
+        worn = worn.filter(function (w) { return typeOf[w] !== type; });
+      }
+      worn.push(id);
+    }
+    refresh();
+    post("/v1/avatar/set-wearing-assets", { assetIds: worn });
   });
 });
+
+document.querySelectorAll(".chip").forEach(function (chip) {
+  chip.addEventListener("click", function () {
+    document.querySelectorAll(".chip").forEach(function (c) { c.classList.remove("active"); });
+    chip.classList.add("active");
+    var cat = chip.dataset.cat;
+    document.querySelectorAll(".card").forEach(function (card) {
+      card.style.display = (cat === "all" || card.dataset.cat === cat) ? "" : "none";
+    });
+  });
+});
+
+document.querySelectorAll(".swatch").forEach(function (s) {
+  s.addEventListener("click", function () {
+    document.querySelectorAll(".swatch").forEach(function (x) { x.classList.remove("selected"); });
+    s.classList.add("selected");
+    var c = Number(s.dataset.color);
+    post("/v1/avatar/set-body-colors", {
+      headColorId: c, torsoColorId: c, rightArmColorId: c,
+      leftArmColorId: c, rightLegColorId: c, leftLegColorId: c
+    });
+  });
+});
+
+refresh();
 """
 
 
 @app.get("/catalog")
 async def page_catalog():
+    current_color = avatar_state["bodyColors"]["headColorId"]
+
+    chips = "".join(
+        f"<button class='chip{' active' if key == 'all' else ''}' "
+        f"data-cat='{key}'>{title}</button>"
+        for key, title in CATALOG_CATEGORIES
+    )
+
+    swatches = []
+    for color_id, hex_value in BODY_COLOR_PALETTE:
+        selected = " selected" if color_id == current_color else ""
+        swatches.append(
+            f"<button class='swatch{selected}' data-color='{color_id}' "
+            f"style='background:{hex_value}' aria-label='Цвет {color_id}'></button>"
+        )
+
     cards = []
     for it in CATALOG_ITEMS:
+        asset_type = it["assetType"]
+        category = ASSET_CATEGORIES.get(asset_type, "accessories")
+        type_title = ASSET_TYPE_RU.get(asset_type, "Вещь")
         price = "Бесплатно" if it["price"] == 0 else f"{it['price']} R$"
         cards.append(
-            "<div class='card'>"
+            f"<div class='card' data-cat='{category}'>"
             f"<img src='/game-icon/{it['id']}.png' alt=''>"
             f"<div class='name'>{html.escape(it['name'])}</div>"
-            f"<div class='price'>{price}</div>"
-            f"<button data-id='{it['id']}'>Надеть</button>"
+            f"<div class='price'>{type_title} · {price}</div>"
+            f"<button class='wear' data-id='{it['id']}' "
+            f"data-type='{asset_type}'>Надеть</button>"
             "</div>"
         )
-    body = "<h1>Каталог DreamBlox</h1><div class='grid'>" + "".join(cards) + "</div>"
-    script = CATALOG_JS.replace("__WORN__", json.dumps(wearing_assets))
-    return html_page("Каталог DreamBlox", body, script)
+
+    body = (
+        "<h1>Каталог DreamBlox</h1>"
+        "<h2>Цвет тела</h2>"
+        f"<div class='row-scroll'>{''.join(swatches)}</div>"
+        "<h2>Категории</h2>"
+        f"<div class='row-scroll'>{chips}</div>"
+        f"<div class='grid'>{''.join(cards)}</div>"
+    )
+    script = (
+        CATALOG_JS.replace("__WORN__", json.dumps(wearing_assets))
+        .replace("__SINGLE__", json.dumps(SINGLE_SLOT_TYPES))
+    )
+    page = (
+        '<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f"<title>Каталог DreamBlox</title><style>{PAGE_CSS}{CATALOG_CSS}</style>"
+        f"</head><body>{body}<script>{script}</script></body></html>"
+    )
+    return HTMLResponse(page)
 
 
 # Дополнительные стили для страниц баланса, условий и аккаунта
