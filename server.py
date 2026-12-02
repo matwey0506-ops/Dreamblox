@@ -36,8 +36,8 @@ GAME_HOST = os.getenv("GAME_HOST", "127.0.0.1")
 GAME_PORT = int(os.getenv("GAME_PORT", "53640"))
 
 # Публичный адрес этого сервера для ссылок на иконки (например,
-# https://lon.hs.vc). Если не задан, берётся из заголовка Host запроса.
-PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").rstrip("/")
+# https://lon.hs.vc). Если переменная пустая, берётся из заголовка Host.
+PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://lon.hs.vc").rstrip("/")
 
 # Имя пользователя по умолчанию, пока никто не вошёл
 DEFAULT_NAME = "Longgkwami"
@@ -229,6 +229,9 @@ async def game_join(request: Request):
         "UserId": 1,
         "PlaceId": place_id,
         "ClientTicket": "test_ticket",
+        "CharacterAppearance": (
+            f"{public_base(request)}/Asset/CharacterFetch.ashx?userId=1"
+        ),
     }
 
 
@@ -245,6 +248,14 @@ async def get_asset(id: str):
     safe_name = Path(id).name
     file_path = (ASSETS_DIR / safe_name).resolve()
 
+    # Если файла с точным именем нет, ищем файл с тем же именем и любым
+    # расширением (например, 12345.rbxm для id=12345)
+    if safe_name and not file_path.is_file():
+        for candidate in sorted(ASSETS_DIR.iterdir()):
+            if candidate.is_file() and candidate.stem == safe_name:
+                file_path = candidate.resolve()
+                break
+
     if (
         not safe_name
         or ASSETS_DIR.resolve() not in file_path.parents
@@ -253,7 +264,8 @@ async def get_asset(id: str):
         log.warning("Ассет не найден: %s", id)
         return JSONResponse({"error": "Asset not found", "id": id}, status_code=404)
 
-    return FileResponse(file_path)
+    # Клиент определяет формат по содержимому, поэтому тип всегда бинарный
+    return FileResponse(file_path, media_type="application/octet-stream")
 
 
 # ---------------------------------------------------------------------------
@@ -1033,18 +1045,28 @@ async def set_wearing_assets(request: Request):
     return {"success": True}
 
 
-# Текущее состояние аватара (в памяти процесса)
-avatar_state = {
+# Текущее состояние аватара (в памяти процесса).
+# "assets" — тот же список, что и wearing_assets (надетые вещи).
+player_avatar = {
     "playerAvatarType": "R6",
-    "scales": {
-        "height": 1, "width": 1, "head": 1, "depth": 1,
-        "proportion": 0, "bodyType": 0,
-    },
+    # Классическая расцветка: игрок может менять её в редакторе аватара
     "bodyColors": {
-        "headColorId": 194, "torsoColorId": 194,
-        "rightArmColorId": 194, "leftArmColorId": 194,
-        "rightLegColorId": 194, "leftLegColorId": 194,
+        "headColorId": 24,
+        "torsoColorId": 23,
+        "rightArmColorId": 24,
+        "leftArmColorId": 24,
+        "rightLegColorId": 119,
+        "leftLegColorId": 119,
     },
+    "scales": {
+        "height": 1.0,
+        "width": 1.0,
+        "head": 1.0,
+        "depth": 1.0,
+        "proportion": 0.0,
+        "bodyType": 0.0,
+    },
+    "assets": wearing_assets,
 }
 
 
@@ -1066,16 +1088,12 @@ async def avatar(user_id: str = "1"):
             }
         )
     return {
-        "scales": dict(avatar_state["scales"]),
-        "playerAvatarType": avatar_state["playerAvatarType"],
-        "bodyColors": dict(avatar_state["bodyColors"]),
+        "scales": dict(player_avatar["scales"]),
+        "playerAvatarType": player_avatar["playerAvatarType"],
+        "bodyColors": dict(player_avatar["bodyColors"]),
         "assets": assets,
-        "defaultShirtApplied": not any(
-            catalog_item(i)["assetType"] == 11 for i in wearing_assets
-        ),
-        "defaultPantsApplied": not any(
-            catalog_item(i)["assetType"] == 12 for i in wearing_assets
-        ),
+        "defaultShirtApplied": False,
+        "defaultPantsApplied": False,
         "emotes": [],
     }
 
@@ -1084,9 +1102,12 @@ async def avatar(user_id: str = "1"):
 @app.post("/v1/avatar/set-body-colors")
 async def set_body_colors(request: Request):
     body = await read_body(request)
-    for key in avatar_state["bodyColors"]:
+    # Цвета могут прийти на верхнем уровне или внутри объекта "bodyColors"
+    if isinstance(body.get("bodyColors"), dict):
+        body = body["bodyColors"]
+    for key in player_avatar["bodyColors"]:
         try:
-            avatar_state["bodyColors"][key] = int(body[key])
+            player_avatar["bodyColors"][key] = int(body[key])
         except (KeyError, TypeError, ValueError):
             continue
     return {"success": True}
@@ -1098,7 +1119,7 @@ async def set_player_avatar_type(request: Request):
     body = await read_body(request)
     value = str(body.get("playerAvatarType", "")).upper()
     if value in ("R6", "R15"):
-        avatar_state["playerAvatarType"] = value
+        player_avatar["playerAvatarType"] = value
         return {"success": True}
     return {"success": False}
 
@@ -1107,9 +1128,9 @@ async def set_player_avatar_type(request: Request):
 @app.post("/v1/avatar/set-scales")
 async def set_scales(request: Request):
     body = await read_body(request)
-    for key in avatar_state["scales"]:
+    for key in player_avatar["scales"]:
         try:
-            avatar_state["scales"][key] = float(body[key])
+            player_avatar["scales"][key] = float(body[key])
         except (KeyError, TypeError, ValueError):
             continue
     return {"success": True}
@@ -1272,7 +1293,7 @@ refresh();
 
 @app.get("/catalog")
 async def page_catalog():
-    current_color = avatar_state["bodyColors"]["headColorId"]
+    current_color = player_avatar["bodyColors"]["headColorId"]
 
     chips = "".join(
         f"<button class='chip{' active' if key == 'all' else ''}' "
@@ -1408,6 +1429,164 @@ async def page_account():
         "</div>"
     )
     return styled_page("Настройки аккаунта", body)
+
+
+# ---------------------------------------------------------------------------
+# 16. Нативный магазин приложения (экран Shop): баланс и детали товаров
+# ---------------------------------------------------------------------------
+
+def catalog_entry(it: dict) -> dict:
+    """Полная карточка товара для экранов каталога."""
+    return {
+        "id": it["id"],
+        "itemType": "Asset",
+        "assetType": it["assetType"],
+        "name": it["name"],
+        "description": it["description"],
+        "productId": it["id"],
+        "price": it["price"],
+        "creatorTargetId": 1,
+        "creatorName": current_name(),
+        "creatorType": "User",
+        "hasVerifiedBadge": False,
+        "favoriteCount": 0,
+        "purchaseCount": 0,
+        "itemStatus": [],
+        "itemRestrictions": [],
+    }
+
+
+# Баланс авторизованного пользователя (без id в пути)
+@app.get("/v1/user/currency")
+async def my_currency():
+    return {"robux": ROBUX_BALANCE}
+
+
+# Список товаров сразу с подробностями (GET)
+@app.get("/v1/search/items/details")
+async def search_items_details():
+    return {
+        "keyword": None,
+        "previousPageCursor": None,
+        "nextPageCursor": None,
+        "data": [catalog_entry(it) for it in CATALOG_ITEMS],
+    }
+
+
+# Подробности по списку товаров (POST: {"items": [{"itemType": "Asset", "id": 1001}]})
+@app.post("/v1/catalog/items/details")
+async def catalog_items_details(request: Request):
+    body = await read_body(request)
+    wanted = []
+    items = body.get("items", [])
+    if isinstance(items, list):
+        for entry in items:
+            try:
+                wanted.append(int(entry.get("id")))
+            except (AttributeError, TypeError, ValueError):
+                continue
+    if not wanted:
+        wanted = [it["id"] for it in CATALOG_ITEMS]
+    return {"data": [catalog_entry(catalog_item(i)) for i in wanted]}
+
+
+# ---------------------------------------------------------------------------
+# 17. Правила редактора аватара и внешний вид персонажа в 3D-игре
+# ---------------------------------------------------------------------------
+
+# Стандартные цвета BrickColor: (id, название, hex)
+BRICK_COLORS = [
+    (1, "White", "#F2F3F3"), (5, "Brick yellow", "#D7C59A"),
+    (18, "Nougat", "#CC8E69"), (21, "Bright red", "#C4281C"),
+    (23, "Bright blue", "#0D69AC"), (24, "Bright yellow", "#F5CD30"),
+    (26, "Black", "#1B2A35"), (28, "Dark green", "#287F47"),
+    (37, "Bright green", "#4B974B"), (102, "Medium blue", "#6E99CA"),
+    (105, "Br. yellowish orange", "#E29B40"), (106, "Bright orange", "#DA8541"),
+    (119, "Br. yellowish green", "#A4BD47"), (125, "Light orange", "#EAB892"),
+    (194, "Medium stone grey", "#A3A2A5"), (199, "Dark stone grey", "#635F62"),
+    (217, "Brown", "#7C5C46"), (226, "Cool yellow", "#FDEA8D"),
+]
+
+# Базовая (укороченная) палитра для первого экрана выбора цвета
+BASIC_BRICK_COLOR_IDS = [1, 5, 18, 125, 217, 26, 194, 21, 23, 24, 28, 105]
+
+
+def brick_color_entries(ids=None) -> list:
+    return [
+        {"brickColorId": cid, "hexColor": hex_value, "name": name}
+        for cid, name, hex_value in BRICK_COLORS
+        if ids is None or cid in ids
+    ]
+
+
+@app.get("/v1/avatar-rules")
+async def avatar_rules():
+    return {
+        "playerAvatarTypes": ["R6", "R15"],
+        "scales": {
+            "height": {"min": 0.9, "max": 1.05, "increment": 0.01},
+            "width": {"min": 0.7, "max": 1.0, "increment": 0.01},
+            "head": {"min": 0.95, "max": 1.0, "increment": 0.01},
+            "proportion": {"min": 0.0, "max": 1.0, "increment": 0.01},
+            "bodyType": {"min": 0.0, "max": 1.0, "increment": 0.01},
+        },
+        "wearableAssetTypes": [
+            {"maxNumber": 3, "id": 8, "name": "Hat"},
+            {"maxNumber": 1, "id": 2, "name": "T-Shirt"},
+            {"maxNumber": 1, "id": 11, "name": "Shirt"},
+            {"maxNumber": 1, "id": 12, "name": "Pants"},
+            {"maxNumber": 1, "id": 18, "name": "Face"},
+            {"maxNumber": 1, "id": 17, "name": "Head"},
+            {"maxNumber": 1, "id": 27, "name": "Torso"},
+            {"maxNumber": 1, "id": 28, "name": "Right Arm"},
+            {"maxNumber": 1, "id": 29, "name": "Left Arm"},
+            {"maxNumber": 1, "id": 30, "name": "Left Leg"},
+            {"maxNumber": 1, "id": 31, "name": "Right Leg"},
+        ],
+        "bodyColorsPalette": brick_color_entries(),
+        "basicBodyColorsPalette": brick_color_entries(BASIC_BRICK_COLOR_IDS),
+        "minimumDeltaEBodyColorDifference": 11.4,
+        "proportionsAndBodyTypeEnabledForUser": True,
+        "defaultClothingAssetLists": {
+            "defaultShirtAssetIds": [],
+            "defaultPantsAssetIds": [],
+        },
+        "bundlesEnabledForUser": False,
+        "emotesEnabledForUser": False,
+    }
+
+
+# Что загружать для внешнего вида персонажа: ссылка на цвета тела
+@app.get("/Asset/CharacterFetch.ashx")
+@app.get("/asset/characterfetch.ashx")
+async def character_fetch(request: Request):
+    url = f"{public_base(request)}/Asset/BodyColors.ashx?userId=1"
+    return Response(content=url, media_type="text/plain")
+
+
+# Цвета тела в формате Roblox XML (для RCCService / Studio)
+@app.get("/Asset/BodyColors.ashx")
+@app.get("/asset/bodycolors.ashx")
+async def body_colors_xml():
+    c = player_avatar["bodyColors"]
+    xml = (
+        '<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" '
+        'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+        'xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" '
+        'version="4">'
+        '<External>null</External><External>nil</External>'
+        '<Item class="BodyColors" referent="RBX0"><Properties>'
+        f'<int name="HeadColor">{c["headColorId"]}</int>'
+        f'<int name="LeftArmColor">{c["leftArmColorId"]}</int>'
+        f'<int name="LeftLegColor">{c["leftLegColorId"]}</int>'
+        '<string name="Name">Body Colors</string>'
+        f'<int name="RightArmColor">{c["rightArmColorId"]}</int>'
+        f'<int name="RightLegColor">{c["rightLegColorId"]}</int>'
+        f'<int name="TorsoColor">{c["torsoColorId"]}</int>'
+        '<bool name="archivable">true</bool>'
+        '</Properties></Item></roblox>'
+    )
+    return Response(content=xml, media_type="application/xml")
 
 
 # ---------------------------------------------------------------------------
