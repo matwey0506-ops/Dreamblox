@@ -6,57 +6,110 @@
 
 Запуск на Render (Start Command):
     uvicorn server:app --host 0.0.0.0 --port $PORT
+
+Переменные окружения (все необязательные, кроме ADMIN_PASSWORD для админки):
+    ADMIN_PASSWORD   пароль админ-панели /admin (логин: admin). Пусто = панель выключена
+    ADMIN_USERNAMES  ники через запятую, которые получают права админа при
+                     регистрации (по умолчанию Longgkwami)
+    DB_PATH          путь к файлу базы SQLite (по умолчанию ./data/sandbox.db)
+    PUBLIC_BASE_URL  публичный адрес сервера (по умолчанию https://lon.hs.vc)
+    ANON_FALLBACK    1 = запросы без cookie считаются последним вошедшим игроком
+                     (только для отладки, небезопасно)
+    PROXY_HOPS       сколько прокси стоит перед сервером (для определения IP)
+    RATE_LIMIT_PER_MIN  лимит запросов с одного IP в минуту (по умолчанию 1200)
+    CHECK_ORIGIN     0 = отключить проверку заголовка Origin у POST-запросов
+    NEW_USER_ROBUX   стартовый баланс новых игроков (по умолчанию 1000)
+    GAME_HOST, GAME_PORT  адрес игрового сервера для Join.ashx
 """
 
+import asyncio
+import base64
+import hashlib
 import html
 import json
 import logging
 import os
+import re
+import secrets
+import sqlite3
 import struct
+import threading
 import time
 import zlib
+from collections import defaultdict, deque
 from functools import lru_cache
 from pathlib import Path
-from urllib.parse import parse_qs
+from typing import Optional
+from urllib.parse import parse_qs, urlparse
 
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+)
 
 # ---------------------------------------------------------------------------
 # Настройки
 # ---------------------------------------------------------------------------
 
-# Папка с игровыми файлами (ассетами) рядом с server.py
-ASSETS_DIR = Path(__file__).parent / "assets"
-ASSETS_DIR.mkdir(exist_ok=True)  # создаём, если её ещё нет
+BASE_DIR = Path(__file__).parent
 
-# Параметры игрового сервера, которые отдаются клиенту в Join.ashx.
-# Можно переопределить через переменные окружения на хостинге.
+# Папка с игровыми файлами (ассетами) рядом с server.py
+ASSETS_DIR = BASE_DIR / "assets"
+ASSETS_DIR.mkdir(exist_ok=True)
+
+# Файл базы данных. На Render без постоянного диска он пропадёт при редеплое:
+# подключите Disk и укажите DB_PATH, например /var/data/sandbox.db
+DB_PATH = Path(os.getenv("DB_PATH", str(BASE_DIR / "data" / "sandbox.db")))
+DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+# Параметры игрового сервера, которые отдаются клиенту в Join.ashx
 GAME_HOST = os.getenv("GAME_HOST", "127.0.0.1")
 GAME_PORT = int(os.getenv("GAME_PORT", "53640"))
 
-# Публичный адрес этого сервера для ссылок на иконки (например,
-# https://lon.hs.vc). Если переменная пустая, берётся из заголовка Host.
+# Публичный адрес этого сервера для абсолютных ссылок. Если переменная
+# пустая, адрес берётся из заголовка Host запроса.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://lon.hs.vc").rstrip("/")
 
-# Имя пользователя по умолчанию, пока никто не вошёл
-DEFAULT_NAME = "Longgkwami"
+# Админ-панель: пароль обязателен, без него /admin отключена
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
 
-# Баланс Robux, одинаковый во всех ответах
-ROBUX_BALANCE = 999999999
+# Ники, которые получают права администратора при регистрации
+ADMIN_USERNAMES = {
+    n.strip().lower()
+    for n in os.getenv("ADMIN_USERNAMES", "Longgkwami").split(",")
+    if n.strip()
+}
+
+# Отладка: считать запросы без cookie последним вошедшим игроком
+ANON_FALLBACK = os.getenv("ANON_FALLBACK", "0") == "1"
+
+# Защита
+PROXY_HOPS = int(os.getenv("PROXY_HOPS", "1"))
+RATE_LIMIT_PER_MIN = int(os.getenv("RATE_LIMIT_PER_MIN", "1200"))
+CHECK_ORIGIN = os.getenv("CHECK_ORIGIN", "1") != "0"
+MAX_BODY_BYTES = 1_000_000
+
+# Деньги
+NEW_USER_ROBUX = int(os.getenv("NEW_USER_ROBUX", "1000"))
+ADMIN_ROBUX = 999999999
 
 # Тестовый CSRF-токен, который сервер добавляет в каждый ответ
 CSRF_TOKEN = "test_csrf_token"
 
-# Тестовое значение сессионной cookie .ROBLOSECURITY (не настоящий токен:
-# это просто строка-заглушка длинного реалистичного вида)
-SESSION_COOKIE_VALUE = (
+# Префикс значения cookie .ROBLOSECURITY (после него идёт случайный токен сессии)
+COOKIE_PREFIX = (
     "_|WARNING:-DO-NOT-SHARE-THIS.--Sharing-this-will-allow-someone-to-log-in-"
-    "as-you-and-to-steal-your-ROBUX-and-items.|_1234567890ABCDEF"
+    "as-you-and-to-steal-your-ROBUX-and-items.|_"
 )
 
 # Заголовки, значения которых нельзя печатать в логи хостинга
 SENSITIVE_HEADERS = {"authorization", "cookie", "set-cookie", "x-api-key"}
+
+UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 # ---------------------------------------------------------------------------
 # Логирование
@@ -70,11 +123,78 @@ log = logging.getLogger("sandbox-server")
 
 app = FastAPI(title="Sandbox Game Backend")
 
+# ---------------------------------------------------------------------------
+# Защита: лимиты запросов, определение IP, проверка Origin
+# ---------------------------------------------------------------------------
+
+# Ведро = список меток времени запросов по ключу (IP, ник и т. д.)
+rate_buckets = defaultdict(deque)
+_last_cleanup = [time.monotonic()]
+
+
+def bucket_count(key: str, window: float) -> int:
+    """Сколько событий было по ключу за последние window секунд."""
+    now = time.monotonic()
+    q = rate_buckets[key]
+    while q and q[0] <= now - window:
+        q.popleft()
+    return len(q)
+
+
+def bucket_add(key: str) -> None:
+    rate_buckets[key].append(time.monotonic())
+
+
+def rate_allow(key: str, limit: int, window: float) -> bool:
+    """Записывает событие и возвращает False, если лимит уже исчерпан."""
+    if bucket_count(key, window) >= limit:
+        return False
+    bucket_add(key)
+    return True
+
+
+def cleanup_buckets() -> None:
+    """Раз в пять минут выбрасывает старые ключи, чтобы память не росла."""
+    now = time.monotonic()
+    if now - _last_cleanup[0] < 300:
+        return
+    _last_cleanup[0] = now
+    for key in list(rate_buckets):
+        q = rate_buckets[key]
+        if not q or q[-1] < now - 3600:
+            del rate_buckets[key]
+
+
+def client_ip(request: Request) -> str:
+    """IP клиента с учётом прокси (берём адрес, записанный ближайшим прокси)."""
+    xff = request.headers.get("x-forwarded-for", "")
+    parts = [p.strip() for p in xff.split(",") if p.strip()]
+    if parts and PROXY_HOPS > 0:
+        return parts[max(0, len(parts) - PROXY_HOPS)]
+    return request.client.host if request.client else "?"
+
+
+def origin_ok(request: Request) -> bool:
+    """
+    Защита от подделки запросов с чужих сайтов: если браузер прислал
+    заголовок Origin, он должен совпадать с адресом нашего сервера.
+    Нативное приложение Origin не шлёт, его это не затрагивает.
+    """
+    if not CHECK_ORIGIN:
+        return True
+    origin = request.headers.get("origin")
+    if not origin:
+        return True
+    allowed = {request.headers.get("host", ""), urlparse(PUBLIC_BASE_URL).netloc}
+    return urlparse(origin).netloc in allowed
+
 
 @app.middleware("http")
 async def log_requests(request: Request, call_next):
-    """Подробно логирует каждый входящий запрос и статус ответа."""
+    """Логирует запрос, применяет лимиты и добавляет служебные заголовки."""
     started = time.perf_counter()
+    ip = client_ip(request)
+    cleanup_buckets()
 
     # Скрываем значения чувствительных заголовков
     headers = {
@@ -83,16 +203,35 @@ async def log_requests(request: Request, call_next):
     }
 
     log.info("→ %s %s", request.method, request.url)
-    log.info("   Host: %s | Клиент: %s", request.headers.get("host"),
-             request.client.host if request.client else "?")
+    log.info("   Host: %s | Клиент: %s", request.headers.get("host"), ip)
     log.info("   Query: %s", dict(request.query_params))
     log.info("   Headers: %s", json.dumps(headers, ensure_ascii=False))
 
-    response = await call_next(request)
+    try:
+        length = int(request.headers.get("content-length", "0"))
+    except ValueError:
+        length = 0
+
+    if length > MAX_BODY_BYTES:
+        response = JSONResponse({"error": "Payload too large"}, status_code=413)
+    elif not rate_allow(f"ip:{ip}", RATE_LIMIT_PER_MIN, 60):
+        log.warning("Лимит запросов превышен: %s", ip)
+        response = JSONResponse(
+            {"error": "Too many requests"},
+            status_code=429,
+            headers={"Retry-After": "30"},
+        )
+    elif request.method in UNSAFE_METHODS and not origin_ok(request):
+        log.warning("Заблокирован чужой Origin: %s", request.headers.get("origin"))
+        response = JSONResponse({"error": "Cross-origin request blocked"}, status_code=403)
+    else:
+        response = await call_next(request)
 
     # CSRF-заглушка: отдаём токен в каждом ответе, чтобы клиент 2021 года
     # никогда не застревал на проверке (первый POST -> 403 -> повтор с токеном).
     response.headers["x-csrf-token"] = CSRF_TOKEN
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "same-origin"
 
     elapsed_ms = (time.perf_counter() - started) * 1000
     log.info("← %s %s -> %s (%.1f мс)", request.method, request.url.path,
@@ -101,17 +240,19 @@ async def log_requests(request: Request, call_next):
 
 
 # ---------------------------------------------------------------------------
-# Общее состояние и вспомогательные функции
+# Общие вспомогательные функции
 # ---------------------------------------------------------------------------
 
-# Имя последнего пользователя, который вошёл или зарегистрировался.
-# Хранится в памяти процесса (после перезапуска сервера сбрасывается).
-current_user = {"name": None}
+def to_int(value) -> Optional[int]:
+    """Безопасно приводит значение к int, иначе None."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
-def current_name() -> str:
-    """Имя вошедшего игрока (из памяти) или имя по умолчанию."""
-    return current_user["name"] or DEFAULT_NAME
+def iso(ts: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
 
 
 async def read_body(request: Request) -> dict:
@@ -161,19 +302,396 @@ def public_base(request: Request) -> str:
     return f"{scheme}://{host}"
 
 
-# ---------------------------------------------------------------------------
-# 1. Проверка авторизации
-# ---------------------------------------------------------------------------
-
-@app.get("/v1/users/authenticated")
-async def authenticated_user():
-    """«Авторизует» игрока: последнее введённое имя или имя по умолчанию."""
-    name = current_name()
-    return {"id": 1, "name": name, "displayName": name}
+def unauthorized() -> JSONResponse:
+    return JSONResponse(
+        {"errors": [{"code": 0, "message": "Authorization has been denied for this request."}]},
+        status_code=401,
+    )
 
 
+def error_response(code: int, message: str, status: int = 400) -> JSONResponse:
+    return JSONResponse({"errors": [{"code": code, "message": message}]}, status_code=status)
+
+
 # ---------------------------------------------------------------------------
-# 2. Настройки клиента (Feature Flags)
+# База данных (SQLite)
+# ---------------------------------------------------------------------------
+
+_db = sqlite3.connect(str(DB_PATH), check_same_thread=False)
+_db.row_factory = sqlite3.Row
+_db_lock = threading.Lock()
+
+
+def db_exec(sql: str, params=()):
+    with _db_lock:
+        cur = _db.execute(sql, params)
+        _db.commit()
+        return cur
+
+
+def db_one(sql: str, params=()):
+    with _db_lock:
+        return _db.execute(sql, params).fetchone()
+
+
+def db_all(sql: str, params=()):
+    with _db_lock:
+        return _db.execute(sql, params).fetchall()
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    pw_hash TEXT NOT NULL,
+    is_admin INTEGER NOT NULL DEFAULT 0,
+    banned INTEGER NOT NULL DEFAULT 0,
+    robux INTEGER NOT NULL DEFAULT 0,
+    avatar_json TEXT NOT NULL,
+    inventory_json TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS friends (
+    user_id INTEGER NOT NULL,
+    friend_id INTEGER NOT NULL,
+    PRIMARY KEY (user_id, friend_id)
+);
+CREATE TABLE IF NOT EXISTS friend_requests (
+    from_id INTEGER NOT NULL,
+    to_id INTEGER NOT NULL,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (from_id, to_id)
+);
+CREATE TABLE IF NOT EXISTS notifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    is_read INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS games (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    player_count INTEGER NOT NULL DEFAULT 0,
+    up_votes INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS catalog_items (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    asset_type INTEGER NOT NULL,
+    price INTEGER NOT NULL DEFAULT 0,
+    description TEXT NOT NULL DEFAULT ''
+);
+"""
+
+# Стартовые игры: (id, название, описание, игроков, лайков)
+SEED_GAMES = [
+    (1818, "Classic Crossroads", "Классическая карта-перекрёсток.", 12, 150),
+    (1819, "DreamBlox Obby", "Полоса препятствий DreamBlox.", 5, 95),
+]
+
+# Стартовые вещи: (id, название, assetType, описание). Всё бесплатно.
+SEED_ITEMS = [
+    # Аксессуары (Hat)
+    (1001, "Admin Crown", 8, "Корона администратора."),
+    (1002, "Dominus Empyreus", 8, "Легендарный головной убор."),
+    (1003, "Valkyrie Helm", 8, "Шлем валькирии."),
+    (1004, "Classic Cap", 8, "Простая кепка."),
+    (1005, "Top Hat", 8, "Классический цилиндр."),
+    (1006, "Cowboy Hat", 8, "Ковбойская шляпа."),
+    # Рубашки
+    (2001, "Basic Blue Shirt", 11, "Простая синяя рубашка."),
+    (2002, "Red Hoodie", 11, "Красная толстовка."),
+    (2003, "Green Jacket", 11, "Зелёная куртка."),
+    # Штаны
+    (2101, "Basic Jeans", 12, "Обычные джинсы."),
+    (2102, "Black Pants", 12, "Чёрные штаны."),
+    (2103, "Khaki Shorts", 12, "Шорты цвета хаки."),
+    # Футболки
+    (2201, "DreamBlox Tee", 2, "Фирменная футболка DreamBlox."),
+    (2202, "Smile Tee", 2, "Футболка со смайлом."),
+    # Лица
+    (3001, "Smile", 18, "Классическая улыбка."),
+    (3002, "Cool Face", 18, "Крутое лицо."),
+    (3003, "Surprised", 18, "Удивлённое лицо."),
+    # Части тела
+    (4001, "Classic Head", 17, "Классическая голова."),
+    (4002, "Round Head", 17, "Круглая голова."),
+    (4101, "Classic Torso", 27, "Классический торс."),
+    (4102, "Broad Torso", 27, "Широкий торс."),
+    (4201, "Classic Right Arm", 28, "Классическая правая рука."),
+    (4202, "Classic Left Arm", 29, "Классическая левая рука."),
+    (4301, "Classic Left Leg", 30, "Классическая левая нога."),
+    (4302, "Classic Right Leg", 31, "Классическая правая нога."),
+]
+
+
+def init_db() -> None:
+    """Создаёт таблицы, наполняет игры и каталог, чистит старые сессии."""
+    with _db_lock:
+        _db.executescript(SCHEMA)
+        _db.commit()
+    if not db_one("SELECT 1 FROM games LIMIT 1"):
+        with _db_lock:
+            _db.executemany(
+                "INSERT INTO games (id, name, description, player_count, up_votes) "
+                "VALUES (?, ?, ?, ?, ?)",
+                SEED_GAMES,
+            )
+            _db.commit()
+    if not db_one("SELECT 1 FROM catalog_items LIMIT 1"):
+        with _db_lock:
+            _db.executemany(
+                "INSERT INTO catalog_items (id, name, asset_type, price, description) "
+                "VALUES (?, ?, ?, 0, ?)",
+                SEED_ITEMS,
+            )
+            _db.commit()
+    db_exec("DELETE FROM sessions WHERE created_at < ?", (time.time() - 366 * 86400,))
+
+
+# ---------------------------------------------------------------------------
+# Пароли и сессии
+# ---------------------------------------------------------------------------
+
+def hash_password(password: str) -> str:
+    """Хэш пароля через scrypt со случайной солью (пароль нигде не хранится)."""
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(password.encode(), salt=salt, n=2 ** 14, r=8, p=1, dklen=32)
+    return f"scrypt${salt.hex()}${digest.hex()}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        _, salt_hex, digest_hex = stored.split("$")
+        digest = hashlib.scrypt(
+            password.encode(), salt=bytes.fromhex(salt_hex),
+            n=2 ** 14, r=8, p=1, dklen=32,
+        )
+        return secrets.compare_digest(digest.hex(), digest_hex)
+    except Exception:
+        return False
+
+
+# Хэш-пустышка: проверяем пароль и для несуществующих ников, чтобы по
+# времени ответа нельзя было угадать, какие ники зарегистрированы
+DUMMY_HASH = hash_password("dummy-password-for-timing")
+
+
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def create_session(user_id: int) -> str:
+    """Создаёт сессию и возвращает значение cookie .ROBLOSECURITY."""
+    token = secrets.token_urlsafe(32)
+    db_exec(
+        "INSERT INTO sessions (token_hash, user_id, created_at) VALUES (?, ?, ?)",
+        (_token_hash(token), user_id, time.time()),
+    )
+    return COOKIE_PREFIX + token
+
+
+def drop_session(cookie_value: str) -> None:
+    token = cookie_value[len(COOKIE_PREFIX):] if cookie_value.startswith(COOKIE_PREFIX) else cookie_value
+    db_exec("DELETE FROM sessions WHERE token_hash = ?", (_token_hash(token),))
+
+
+# ---------------------------------------------------------------------------
+# Пользователи, аватар, инвентарь
+# ---------------------------------------------------------------------------
+
+def default_avatar() -> dict:
+    """Классический R6-аватар с расцветкой по умолчанию."""
+    return {
+        "playerAvatarType": "R6",
+        "bodyColors": {
+            "headColorId": 24,
+            "torsoColorId": 23,
+            "rightArmColorId": 24,
+            "leftArmColorId": 24,
+            "rightLegColorId": 119,
+            "leftLegColorId": 119,
+        },
+        "scales": {
+            "height": 1.0, "width": 1.0, "head": 1.0, "depth": 1.0,
+            "proportion": 0.0, "bodyType": 0.0,
+        },
+        "assets": [],
+    }
+
+
+def row_to_user(row) -> dict:
+    avatar = default_avatar()
+    try:
+        saved = json.loads(row["avatar_json"])
+        for key in ("bodyColors", "scales"):
+            if isinstance(saved.get(key), dict):
+                avatar[key].update(saved[key])
+        if saved.get("playerAvatarType") in ("R6", "R15"):
+            avatar["playerAvatarType"] = saved["playerAvatarType"]
+        if isinstance(saved.get("assets"), list):
+            avatar["assets"] = [i for i in (to_int(x) for x in saved["assets"]) if i is not None]
+    except (ValueError, TypeError, AttributeError):
+        pass
+    try:
+        inventory = [i for i in (to_int(x) for x in json.loads(row["inventory_json"])) if i is not None]
+    except (ValueError, TypeError):
+        inventory = []
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "is_admin": bool(row["is_admin"]),
+        "banned": bool(row["banned"]),
+        "robux": row["robux"],
+        "avatar": avatar,
+        "inventory": inventory,
+        "created_at": row["created_at"],
+    }
+
+
+def get_user_by_id(user_id) -> Optional[dict]:
+    uid = to_int(user_id)
+    if uid is None:
+        return None
+    row = db_one("SELECT * FROM users WHERE id = ?", (uid,))
+    return row_to_user(row) if row else None
+
+
+def get_user_by_name(name: str) -> Optional[dict]:
+    row = db_one("SELECT * FROM users WHERE name = ?", (name,))
+    return row_to_user(row) if row else None
+
+
+def save_avatar(user: dict) -> None:
+    db_exec("UPDATE users SET avatar_json = ? WHERE id = ?",
+            (json.dumps(user["avatar"]), user["id"]))
+
+
+def save_inventory(user: dict) -> None:
+    db_exec("UPDATE users SET inventory_json = ? WHERE id = ?",
+            (json.dumps(user["inventory"]), user["id"]))
+
+
+# Когда игрок последний раз присылал запросы (для статуса «онлайн»)
+last_seen = {}
+# Последний вошедший игрок (используется только при ANON_FALLBACK=1)
+last_login = {"id": None}
+
+
+def get_user(request: Request) -> Optional[dict]:
+    """Определяет игрока по cookie .ROBLOSECURITY. Нет сессии — None."""
+    user = None
+    raw = request.cookies.get(".ROBLOSECURITY")
+    if raw:
+        token = raw[len(COOKIE_PREFIX):] if raw.startswith(COOKIE_PREFIX) else raw
+        row = db_one("SELECT user_id FROM sessions WHERE token_hash = ?", (_token_hash(token),))
+        if row:
+            user = get_user_by_id(row["user_id"])
+    if user is None and ANON_FALLBACK and last_login["id"]:
+        user = get_user_by_id(last_login["id"])
+    if user and user["banned"]:
+        return None
+    if user:
+        last_seen[user["id"]] = time.time()
+    return user
+
+
+def is_online(user_id: int) -> bool:
+    return time.time() - last_seen.get(user_id, 0) < 120
+
+
+def balance_of(user: dict) -> int:
+    return ADMIN_ROBUX if user["is_admin"] else user["robux"]
+
+
+def creator_info():
+    """Создатель игр и вещей: первый администратор или «DreamBlox»."""
+    row = db_one("SELECT id, name FROM users WHERE is_admin = 1 ORDER BY id LIMIT 1")
+    return (row["id"], row["name"]) if row else (1, "DreamBlox")
+
+
+# ---------------------------------------------------------------------------
+# Игры и каталог (хранятся в базе, редактируются в админ-панели)
+# ---------------------------------------------------------------------------
+
+def game_row(r) -> dict:
+    return {"id": r["id"], "name": r["name"], "description": r["description"],
+            "playerCount": r["player_count"], "upVotes": r["up_votes"]}
+
+
+def all_games() -> list:
+    return [game_row(r) for r in db_all("SELECT * FROM games ORDER BY id")]
+
+
+def game_entry(place_id: int) -> dict:
+    """Данные игры; для неизвестного id возвращаем заглушку, чтобы Play работал."""
+    row = db_one("SELECT * FROM games WHERE id = ?", (place_id,))
+    if row:
+        return game_row(row)
+    return {"id": place_id, "name": f"Place {place_id}", "description": "",
+            "playerCount": 0, "upVotes": 0}
+
+
+def item_row(r) -> dict:
+    return {"id": r["id"], "name": r["name"], "assetType": r["asset_type"],
+            "price": r["price"], "description": r["description"]}
+
+
+def all_items() -> list:
+    return [item_row(r) for r in db_all("SELECT * FROM catalog_items ORDER BY id")]
+
+
+def find_item(item_id: int) -> Optional[dict]:
+    row = db_one("SELECT * FROM catalog_items WHERE id = ?", (item_id,))
+    return item_row(row) if row else None
+
+
+def catalog_item(item_id: int) -> dict:
+    """Товар из каталога; для неизвестного id возвращаем заглушку."""
+    return find_item(item_id) or {
+        "id": item_id, "name": f"Item {item_id}", "assetType": 8,
+        "price": 0, "description": "",
+    }
+
+
+# Типы ассетов (числа как в каталоге 2021 года)
+ASSET_TYPE_NAMES = {
+    2: "T-Shirt", 8: "Hat", 11: "Shirt", 12: "Pants", 17: "Head", 18: "Face",
+    27: "Torso", 28: "RightArm", 29: "LeftArm", 30: "LeftLeg", 31: "RightLeg",
+}
+
+# Русские подписи типов (для веб-витрины)
+ASSET_TYPE_RU = {
+    2: "Футболка", 8: "Аксессуар", 11: "Рубашка", 12: "Штаны", 17: "Голова",
+    18: "Лицо", 27: "Торс", 28: "Правая рука", 29: "Левая рука",
+    30: "Левая нога", 31: "Правая нога",
+}
+
+# Категории витрины: аксессуары, одежда, части тела
+ASSET_CATEGORIES = {
+    8: "accessories",
+    2: "clothing", 11: "clothing", 12: "clothing",
+    17: "body", 18: "body", 27: "body", 28: "body", 29: "body",
+    30: "body", 31: "body",
+}
+
+# Типы, где можно носить только одну вещь (новая заменяет старую)
+SINGLE_SLOT_TYPES = [2, 11, 12, 17, 18, 27, 28, 29, 30, 31]
+
+
+# Запускаем инициализацию базы при старте сервера
+init_db()
+
+
+# ---------------------------------------------------------------------------
+# 1. Настройки клиента (Feature Flags)
 # ---------------------------------------------------------------------------
 
 def build_settings() -> dict:
@@ -197,7 +715,7 @@ async def settings_android():
 
 
 # ---------------------------------------------------------------------------
-# 3. Параметры подключения к игровой сессии
+# 2. Параметры подключения к игровой сессии
 # ---------------------------------------------------------------------------
 
 @app.get("/Game/Join.ashx")
@@ -206,6 +724,7 @@ async def settings_android():
 @app.post("/game/join.ashx")
 async def game_join(request: Request):
     """Возвращает конфиг подключения. placeId берём из query или из тела."""
+    user = get_user(request)
     place_id = request.query_params.get("placeId")
 
     # Для POST пробуем достать placeId из JSON-тела
@@ -222,54 +741,59 @@ async def game_join(request: Request):
     except (TypeError, ValueError):
         pass
 
+    user_id = user["id"] if user else 1
     return {
         "MachineAddress": GAME_HOST,
         "ServerPort": GAME_PORT,
-        "UserName": "Player1",
-        "UserId": 1,
+        "UserName": user["name"] if user else "Player1",
+        "UserId": user_id,
         "PlaceId": place_id,
         "ClientTicket": "test_ticket",
         "CharacterAppearance": (
-            f"{public_base(request)}/Asset/CharacterFetch.ashx?userId=1"
+            f"{public_base(request)}/Asset/CharacterFetch.ashx?userId={user_id}"
         ),
     }
 
 
 # ---------------------------------------------------------------------------
-# 4. Загрузка игровых файлов (ассетов)
+# 3. Загрузка игровых файлов (ассетов)
 # ---------------------------------------------------------------------------
+
+def find_asset_file(asset_id: str) -> Optional[Path]:
+    """
+    Ищет ./assets/<id>; если точного имени нет, берёт файл с тем же именем
+    и любым расширением (12345.rbxm для id=12345). Защищено от ../
+    """
+    safe_name = Path(asset_id).name
+    if not safe_name:
+        return None
+    file_path = (ASSETS_DIR / safe_name).resolve()
+    if file_path.is_file() and ASSETS_DIR.resolve() in file_path.parents:
+        return file_path
+    for candidate in sorted(ASSETS_DIR.iterdir()):
+        if candidate.is_file() and candidate.stem == safe_name:
+            return candidate.resolve()
+    return None
+
 
 @app.get("/v1/asset/")
 @app.get("/v1/asset")
-async def get_asset(id: str):
+@app.get("/asset/")
+@app.get("/asset")
+@app.get("/Asset/")
+@app.get("/Asset")
+async def get_asset(id: str = ""):
     """Отдаёт файл ./assets/<id> или 404, если его нет."""
-    # Защита от path traversal (например, id=../../etc/passwd):
-    # оставляем только имя файла и проверяем, что путь внутри ASSETS_DIR
-    safe_name = Path(id).name
-    file_path = (ASSETS_DIR / safe_name).resolve()
-
-    # Если файла с точным именем нет, ищем файл с тем же именем и любым
-    # расширением (например, 12345.rbxm для id=12345)
-    if safe_name and not file_path.is_file():
-        for candidate in sorted(ASSETS_DIR.iterdir()):
-            if candidate.is_file() and candidate.stem == safe_name:
-                file_path = candidate.resolve()
-                break
-
-    if (
-        not safe_name
-        or ASSETS_DIR.resolve() not in file_path.parents
-        or not file_path.is_file()
-    ):
+    file_path = find_asset_file(id)
+    if file_path is None:
         log.warning("Ассет не найден: %s", id)
         return JSONResponse({"error": "Asset not found", "id": id}, status_code=404)
-
     # Клиент определяет формат по содержимому, поэтому тип всегда бинарный
     return FileResponse(file_path, media_type="application/octet-stream")
 
 
 # ---------------------------------------------------------------------------
-# 5. Настройки голосового чата
+# 4. Настройки голосового чата
 # ---------------------------------------------------------------------------
 
 @app.get("/v1/settings")
@@ -278,24 +802,24 @@ async def voice_settings():
 
 
 # ---------------------------------------------------------------------------
-# 6. Стартовые запросы мобильного клиента (Splash Screen)
+# 5. Стартовые запросы мобильного клиента (Splash Screen)
 # ---------------------------------------------------------------------------
 
-# 6.1. Телеметрия/аналитика: просто подтверждаем получение
+# 5.1. Телеметрия/аналитика: просто подтверждаем получение
 @app.get("/mobile/pbe")
 @app.post("/mobile/pbe")
 async def mobile_pbe():
     return {"status": "ok"}
 
 
-# 6.2. Проверка версии приложения: "None" = обновление не требуется
+# 5.2. Проверка версии приложения: "None" = обновление не требуется
 @app.get("/v1/app-version")
 @app.get("/mobileapi/check-app-version")
 async def check_app_version():
     return {"data": {"UpgradeAction": "None"}}
 
 
-# 6.3. Инициализация устройства
+# 5.3. Инициализация устройства
 @app.get("/device/initialize")
 @app.post("/device/initialize")
 async def device_initialize():
@@ -305,12 +829,9 @@ async def device_initialize():
     }
 
 
-# 6.4. Переводы и локализация интерфейса.
-# Если клиент ожидает другую структуру ответа, это будет видно в логах —
-# тогда поправьте формат здесь.
+# 5.4. Переводы и локализация интерфейса
 @app.get("/v1/translations")
 async def translations():
-    # Пустой словарь локализации без ошибки 404
     return {"data": {}}
 
 
@@ -324,39 +845,48 @@ async def supported_locales():
     }
 
 
-# 6.5. Клиентские политики (Universal App Configuration / GUAC):
-# для любого behavior_name возвращаем пустой валидный JSON-объект
+# 5.5. Клиентские политики (Universal App Configuration / GUAC)
 @app.get("/universal-app-configuration/v1/behaviors/{behavior_name}/content")
 async def uac_behavior_content(behavior_name: str):
     log.info("Запрошена политика (behavior): %s", behavior_name)
     return {}
 
 
+# 5.6. Список поддерживаемых локалей
+@app.get("/v1/locales/user-localization-locus-supported-locales")
+@app.get("/v1/locales/supported-locales")
+async def locales_supported():
+    def locale(lid, code, name, native, lang_id, lang_code):
+        return {
+            "locale": {
+                "id": lid,
+                "locale": code,
+                "name": name,
+                "nativeName": native,
+                "language": {
+                    "id": lang_id,
+                    "name": name,
+                    "nativeName": native,
+                    "languageCode": lang_code,
+                },
+            },
+            "isEnabledForFullExperience": True,
+            "isEnabledForSignupAndLogin": True,
+            "isEnabledForInGameUgc": True,
+        }
+
+    return {
+        "data": [
+            locale(1, "en_us", "English", "English", 41, "en"),
+            locale(2, "ru_ru", "Russian", "Русский", 42, "ru"),
+        ]
+    }
+
+
 # ---------------------------------------------------------------------------
-# 7. Регистрация, вход, валидация полей и счётчики
+# 6. Счётчики аналитики
 # ---------------------------------------------------------------------------
 
-# 7.1. Проверка имени пользователя (валидация при вводе)
-@app.get("/v1/usernames/validate")
-@app.post("/v1/usernames/validate")
-@app.get("/UserCheck/checkifinvalidusernameforsignup")
-@app.post("/UserCheck/checkifinvalidusernameforsignup")
-@app.get("/v1/users/validate-username")
-@app.post("/v1/users/validate-username")
-async def validate_username():
-    return {"code": 0, "message": "Username is valid"}
-
-
-# 7.2. Проверка надёжности пароля (валидация при вводе)
-@app.get("/v2/passwords/validate")
-@app.post("/v2/passwords/validate")
-@app.get("/v1/passwords/validate")
-@app.post("/v1/passwords/validate")
-async def validate_password():
-    return {"code": 0, "message": "Password is valid"}
-
-
-# 7.3. Счётчики аналитики: просто отвечаем 200 OK
 @app.get("/v1.1/Counters/Increment/")
 @app.post("/v1.1/Counters/Increment/")
 @app.get("/v1.1/Counters/Increment")
@@ -365,39 +895,110 @@ async def counters_increment():
     return {"status": "ok"}
 
 
-# 7.4. Регистрация и вход. Это учебная заглушка: пароль не проверяется
-# и не сохраняется, любой логин считается успешным.
-@app.post("/signup/v1")
-@app.post("/v2/signup")
-@app.post("/v1/signup")
-@app.post("/v2/login")
-@app.post("/v1/login")
-async def signup_or_login(request: Request):
-    # Принимаем любые поля (username, cvalue, password, ctype и т. д.)
+# ---------------------------------------------------------------------------
+# 7. Регистрация, вход и проверка полей
+# ---------------------------------------------------------------------------
+
+USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{3,20}$")
+
+
+def username_error(name: str):
+    """Возвращает (код, сообщение) при ошибке или None, если ник подходит."""
+    if not USERNAME_RE.match(name):
+        return (4, "Username must be 3-20 characters: letters, digits, underscore")
+    if get_user_by_name(name):
+        return (1, "Username is already in use")
+    return None
+
+
+def password_error(password: str):
+    if len(password) < 8:
+        return (1, "Password must be at least 8 characters")
+    if len(password) > 128:
+        return (1, "Password is too long")
+    return None
+
+
+async def extract_field(request: Request, *names: str) -> str:
+    """Ищет значение поля в query или в теле запроса (JSON / форма)."""
+    wanted = set(names)
+    for key, value in request.query_params.items():
+        if key.lower() in wanted:
+            return value
     body = await read_body(request)
+    for key, value in body.items():
+        if str(key).lower() in wanted and isinstance(value, (str, int)):
+            return str(value)
+    return ""
 
-    # Имя берём из username или cvalue, иначе остаётся прежнее / по умолчанию
-    raw_name = body.get("username") or body.get("cvalue") or current_name()
-    name = str(raw_name).strip()[:50] or DEFAULT_NAME
 
-    # Запоминаем имя, чтобы остальные маршруты вернули того же пользователя
-    current_user["name"] = name
-    log.info("Вход/регистрация: пользователь %s", name)
+# 7.1. Проверка ника при вводе (если поле не пришло, считаем ник допустимым)
+@app.get("/v1/usernames/validate")
+@app.post("/v1/usernames/validate")
+@app.get("/UserCheck/checkifinvalidusernameforsignup")
+@app.post("/UserCheck/checkifinvalidusernameforsignup")
+@app.get("/v1/users/validate-username")
+@app.post("/v1/users/validate-username")
+async def validate_username(request: Request):
+    name = (await extract_field(request, "username", "name", "cvalue")).strip()
+    err = username_error(name) if name else None
+    if err:
+        return {"code": err[0], "message": err[1]}
+    return {"code": 0, "message": "Username is valid"}
 
-    # Для регистрации и входа отдаём сразу все поля, которые могут
-    # ожидать разные версии клиента
-    payload = {
-        "userId": 1,
-        "user": {"id": 1, "name": name, "displayName": name},
-        "isBanned": False,
-        "starterPlaceId": 1818,
+
+# 7.2. Проверка пароля при вводе
+@app.get("/v2/passwords/validate")
+@app.post("/v2/passwords/validate")
+@app.get("/v1/passwords/validate")
+@app.post("/v1/passwords/validate")
+async def validate_password(request: Request):
+    password = await extract_field(request, "password")
+    err = password_error(password) if password else None
+    if err:
+        return {"code": err[0], "message": err[1]}
+    return {"code": 0, "message": "Password is valid"}
+
+
+# 7.3. Проверки полей на экране регистрации 2021 года (плоский JSON)
+def signup_field_result(err) -> dict:
+    code = err[0] if err else 0
+    message = err[1] if err else ""
+    valid = err is None
+    return {
+        "IsValid": valid, "ErrorCode": code, "ErrorMessage": message,
+        "isValid": valid, "errorCode": code, "errorMessage": message,
     }
-    response = JSONResponse(payload)
-    # Тестовая сессионная cookie на год. secure=True + samesite="none"
-    # работают только по HTTPS (на Render он включён).
+
+
+@app.get("/signup/is-username-valid")
+@app.post("/signup/is-username-valid")
+async def signup_username_valid(request: Request):
+    name = (await extract_field(request, "username", "name", "cvalue")).strip()
+    return signup_field_result(username_error(name) if name else None)
+
+
+@app.get("/signup/is-password-valid")
+@app.post("/signup/is-password-valid")
+async def signup_password_valid(request: Request):
+    password = await extract_field(request, "password")
+    return signup_field_result(password_error(password) if password else None)
+
+
+def auth_response(user: dict, cookie_value: str) -> JSONResponse:
+    """Ответ на успешный вход/регистрацию + сессионная cookie."""
+    response = JSONResponse(
+        {
+            "userId": user["id"],
+            "user": {"id": user["id"], "name": user["name"], "displayName": user["name"]},
+            "isBanned": False,
+            "starterPlaceId": 1818,
+        }
+    )
+    # secure=True + samesite="none" работают только по HTTPS (на Render он включён)
     response.set_cookie(
         key=".ROBLOSECURITY",
-        value=SESSION_COOKIE_VALUE,
+        value=cookie_value,
         max_age=31536000,
         path="/",
         httponly=True,
@@ -407,61 +1008,113 @@ async def signup_or_login(request: Request):
     return response
 
 
+# 7.4. Регистрация
+@app.post("/signup/v1")
+@app.post("/v2/signup")
+@app.post("/v1/signup")
+async def signup(request: Request):
+    ip = client_ip(request)
+    if bucket_count(f"signup:{ip}", 3600) >= 10:
+        return error_response(5, "Too many accounts created. Try again later.", 429)
+
+    body = await read_body(request)
+    name = str(body.get("username") or body.get("cvalue") or "").strip()
+    password = str(body.get("password") or "")
+    err = username_error(name) or password_error(password)
+    if err:
+        return error_response(err[0], err[1])
+
+    pw_hash = await asyncio.to_thread(hash_password, password)
+    free_items = [it["id"] for it in all_items() if it["price"] == 0]
+    is_admin = name.lower() in ADMIN_USERNAMES
+    try:
+        cur = db_exec(
+            "INSERT INTO users (name, pw_hash, is_admin, robux, avatar_json, "
+            "inventory_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (name, pw_hash, int(is_admin), NEW_USER_ROBUX,
+             json.dumps(default_avatar()), json.dumps(free_items), time.time()),
+        )
+    except sqlite3.IntegrityError:
+        return error_response(1, "Username is already in use")
+
+    bucket_add(f"signup:{ip}")
+    user = get_user_by_id(cur.lastrowid)
+    last_login["id"] = user["id"]
+    log.info("Регистрация: %s (id=%s, admin=%s)", user["name"], user["id"], is_admin)
+    return auth_response(user, create_session(user["id"]))
+
+
+# 7.5. Вход
+@app.post("/v2/login")
+@app.post("/v1/login")
+async def login(request: Request):
+    ip = client_ip(request)
+    body = await read_body(request)
+    name = str(body.get("username") or body.get("cvalue") or "").strip()[:50]
+    password = str(body.get("password") or "")
+
+    # Защита от подбора пароля: не больше 10 неудач за 5 минут на IP и на ник
+    ip_key = f"loginfail:ip:{ip}"
+    name_key = f"loginfail:name:{name.lower()}"
+    if bucket_count(ip_key, 300) >= 10 or bucket_count(name_key, 300) >= 10:
+        return error_response(6, "Too many attempts. Please wait a few minutes.", 429)
+
+    row = db_one("SELECT * FROM users WHERE name = ?", (name,))
+    stored = row["pw_hash"] if row else DUMMY_HASH
+    ok = await asyncio.to_thread(verify_password, password, stored)
+    if not row or not ok:
+        bucket_add(ip_key)
+        bucket_add(name_key)
+        return error_response(1, "Incorrect username or password. Please try again.", 403)
+
+    user = row_to_user(row)
+    if user["banned"]:
+        return error_response(4, "Account has been locked.", 403)
+
+    last_login["id"] = user["id"]
+    log.info("Вход: %s (id=%s)", user["name"], user["id"])
+    return auth_response(user, create_session(user["id"]))
+
+
+# 7.6. Выход
+@app.post("/v2/logout")
+@app.post("/v1/logout")
+async def logout(request: Request):
+    raw = request.cookies.get(".ROBLOSECURITY")
+    if raw:
+        drop_session(raw)
+    response = JSONResponse({})
+    response.delete_cookie(".ROBLOSECURITY", path="/")
+    return response
+
+
 # ---------------------------------------------------------------------------
-# 8. Локализация и профиль
+# 8. Профиль, баланс и проверки сессии
 # ---------------------------------------------------------------------------
 
-# 8.1. Список поддерживаемых локалей
-@app.get("/v1/locales/user-localization-locus-supported-locales")
-@app.get("/v1/locales/supported-locales")
-async def locales_supported():
-    return {
-        "data": [
-            {
-                "locale": {
-                    "id": 1,
-                    "locale": "en_us",
-                    "name": "English",
-                    "nativeName": "English",
-                    "language": {
-                        "id": 41,
-                        "name": "English",
-                        "nativeName": "English",
-                        "languageCode": "en",
-                    },
-                },
-                "isEnabledForFullExperience": True,
-                "isEnabledForSignupAndLogin": True,
-                "isEnabledForInGameUgc": True,
-            },
-            {
-                "locale": {
-                    "id": 2,
-                    "locale": "ru_ru",
-                    "name": "Russian",
-                    "nativeName": "Русский",
-                    "language": {
-                        "id": 42,
-                        "name": "Russian",
-                        "nativeName": "Русский",
-                        "languageCode": "ru",
-                    },
-                },
-                "isEnabledForFullExperience": True,
-                "isEnabledForSignupAndLogin": True,
-                "isEnabledForInGameUgc": True,
-            },
-        ]
-    }
+def unread_count(user_id: int) -> int:
+    row = db_one("SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND is_read = 0",
+                 (user_id,))
+    return row["n"] if row else 0
 
 
-# 8.2. Профиль пользователя
+@app.get("/v1/users/authenticated")
+async def authenticated_user(request: Request):
+    user = get_user(request)
+    if not user:
+        return unauthorized()
+    return {"id": user["id"], "name": user["name"], "displayName": user["name"]}
+
+
 @app.get("/mobileapi/userinfo")
-async def mobile_userinfo():
+async def mobile_userinfo(request: Request):
+    user = get_user(request)
+    if not user:
+        return unauthorized()
     return {
-        "UserID": 1,
-        "UserName": current_name(),
-        "RobuxBalance": ROBUX_BALANCE,
+        "UserID": user["id"],
+        "UserName": user["name"],
+        "RobuxBalance": balance_of(user),
         "TicketsBalance": 0,
         "IsAnyBuildersClubMember": False,
         "ThumbnailUrl": "",
@@ -469,64 +1122,109 @@ async def mobile_userinfo():
 
 
 @app.get("/my/account/json")
-async def my_account_json():
-    name = current_name()
+async def my_account_json(request: Request):
+    user = get_user(request)
+    if not user:
+        return unauthorized()
     return {
-        "UserId": 1,
-        "Name": name,
-        "DisplayName": name,
+        "UserId": user["id"],
+        "Name": user["name"],
+        "DisplayName": user["name"],
         "IsEmailVerified": True,
         "AgeBracket": 0,
         "UserAbove13": True,
         # Доп. поля на случай, если клиент их читает
-        "UserID": 1,
-        "UserName": name,
-        "RobuxBalance": ROBUX_BALANCE,
+        "UserID": user["id"],
+        "UserName": user["name"],
+        "RobuxBalance": balance_of(user),
         "TicketsBalance": 0,
         "IsAnyBuildersClubMember": False,
         "ThumbnailUrl": "",
     }
 
 
-# 8.3. Баланс валюты
-@app.get("/v1/users/1/currency")
-@app.get("/economy/v1/users/1/currency")
-async def user_currency():
-    return {"robux": ROBUX_BALANCE}
-
-
-# 8.4. Присутствие (онлайн-статус) пользователей
-@app.post("/v1/presence/users")
-@app.get("/v1/presence/users")
-async def presence_users():
-    return {"userPresences": []}
-
-
-# ---------------------------------------------------------------------------
-# 9. Валидация полей на экране регистрации (клиент 2021 года)
-# ---------------------------------------------------------------------------
-
-@app.get("/signup/is-username-valid")
-@app.post("/signup/is-username-valid")
-@app.get("/signup/is-password-valid")
-@app.post("/signup/is-password-valid")
-async def signup_field_valid():
-    # Плоский JSON без обёртки "data", ключи в обоих регистрах
+@app.get("/users/account-info")
+@app.get("/v1/users/account-info")
+async def users_account_info(request: Request):
+    user = get_user(request)
+    if not user:
+        return unauthorized()
     return {
-        "IsValid": True,
-        "ErrorCode": 0,
-        "ErrorMessage": "",
-        "isValid": True,
-        "errorCode": 0,
-        "errorMessage": "",
+        "UserId": user["id"],
+        "Username": user["name"],
+        "DisplayName": user["name"],
+        "HasPasswordSet": True,
+        "Email": None,
+        "AgeBracket": 0,
+        # Роли получают только администраторы
+        "Roles": ["Soothsayer", "Administrator"] if user["is_admin"] else [],
+        "MembershipType": 4 if user["is_admin"] else 0,
+        "RobuxBalance": balance_of(user),
+        "NotificationCount": unread_count(user["id"]),
+        "EmailNotificationEnabled": False,
+        "PasswordNotificationEnabled": False,
     }
 
 
-# ---------------------------------------------------------------------------
-# 10. Проверки сессии сразу после входа/регистрации.
-# Все отвечают 200 даже без cookie: в тестовом режиме игрок всегда авторизован.
-# ---------------------------------------------------------------------------
+@app.get("/users/{user_id}/canmanage/{asset_id}")
+async def can_manage_asset(user_id: str, asset_id: str):
+    """Администратор может управлять любым ассетом."""
+    target = get_user_by_id(user_id)
+    return {"Success": True, "CanManage": bool(target and target["is_admin"])}
 
+
+# Баланс авторизованного пользователя (без id в пути)
+@app.get("/v1/user/currency")
+async def my_currency(request: Request):
+    user = get_user(request)
+    if not user:
+        return unauthorized()
+    return {"robux": balance_of(user)}
+
+
+# Баланс по id: свой или (для админа) любой
+@app.get("/v1/users/{user_id}/currency")
+@app.get("/economy/v1/users/{user_id}/currency")
+async def user_currency(user_id: str, request: Request):
+    user = get_user(request)
+    if not user:
+        return unauthorized()
+    if to_int(user_id) != user["id"] and not user["is_admin"]:
+        return error_response(0, "Forbidden", 403)
+    target = get_user_by_id(user_id)
+    return {"robux": balance_of(target) if target else 0}
+
+
+# Присутствие (онлайн-статус) пользователей
+@app.post("/v1/presence/users")
+@app.get("/v1/presence/users")
+async def presence_users(request: Request):
+    body = await read_body(request)
+    raw_ids = body.get("userIds", [])
+    ids = []
+    if isinstance(raw_ids, list):
+        ids = [i for i in (to_int(x) for x in raw_ids) if i is not None][:200]
+    presences = []
+    for uid in ids:
+        if not db_one("SELECT 1 FROM users WHERE id = ?", (uid,)):
+            continue
+        online = is_online(uid)
+        presences.append(
+            {
+                "userPresenceType": 1 if online else 0,
+                "lastLocation": "Online" if online else "Offline",
+                "placeId": None,
+                "rootPlaceId": None,
+                "gameId": None,
+                "universeId": None,
+                "userId": uid,
+                "lastOnline": iso(last_seen.get(uid, 0)),
+            }
+        )
+    return {"userPresences": presences}
+
+
+# Проверки сессии сразу после входа: всегда 200
 @app.get("/v1/account/pin")
 async def account_pin():
     return {"isEnabled": False, "unlockedUntil": None}
@@ -553,68 +1251,8 @@ async def description():
 
 
 # ---------------------------------------------------------------------------
-# 11. Профиль администратора и права управления
+# 9. Витрина игр и активная кнопка Play
 # ---------------------------------------------------------------------------
-
-@app.get("/users/account-info")
-@app.get("/v1/users/account-info")
-async def users_account_info():
-    name = current_name()
-    return {
-        "UserId": 1,
-        "Username": name,
-        "DisplayName": name,
-        "HasPasswordSet": True,
-        "Email": None,
-        "AgeBracket": 0,
-        # Тестовые «админские» роли для пользователя с id = 1
-        "Roles": ["Soothsayer", "Administrator"],
-        "MembershipType": 4,
-        "RobuxBalance": ROBUX_BALANCE,
-        "NotificationCount": 0,
-        "EmailNotificationEnabled": False,
-        "PasswordNotificationEnabled": False,
-    }
-
-
-@app.get("/users/{user_id}/canmanage/{asset_id}")
-async def can_manage_asset(user_id: str, asset_id: str):
-    """Пользователь с id = 1 может управлять любым ассетом."""
-    if user_id == "1":
-        return {"Success": True, "CanManage": True}
-    return {"Success": True, "CanManage": False}
-
-
-# ---------------------------------------------------------------------------
-# 12. Витрина игр и активная кнопка Play
-# ---------------------------------------------------------------------------
-
-# Каталог игр (плейсов). universeId совпадает с placeId для простоты.
-GAMES = {
-    1818: {
-        "name": "Classic Crossroads",
-        "description": "Классическая карта-перекрёсток.",
-        "playerCount": 12,
-        "upVotes": 150,
-    },
-    1819: {
-        "name": "DreamBlox Obby",
-        "description": "Полоса препятствий DreamBlox.",
-        "playerCount": 5,
-        "upVotes": 95,
-    },
-}
-
-
-def game_entry(place_id: int) -> dict:
-    """Данные игры; для неизвестного id возвращаем заглушку, чтобы Play работал."""
-    return GAMES.get(place_id) or {
-        "name": f"Place {place_id}",
-        "description": "",
-        "playerCount": 0,
-        "upVotes": 0,
-    }
-
 
 def popular_sort() -> dict:
     """Единственная категория витрины: «Популярные»."""
@@ -627,7 +1265,7 @@ def popular_sort() -> dict:
         "timeOptionsAvailable": False,
         "genreOptionsAvailable": False,
         "numberOfRows": 1,
-        "numberOfGames": len(GAMES),
+        "numberOfGames": len(all_games()),
         "isDefaultSort": True,
         "contextUniverseId": None,
         "contextCountryRegionId": 0,
@@ -638,9 +1276,10 @@ def popular_sort() -> dict:
 def game_list_item(place_id: int) -> dict:
     """Карточка игры для списков витрины."""
     g = game_entry(place_id)
+    creator_id, creator_name = creator_info()
     return {
-        "creatorId": 1,
-        "creatorName": current_name(),
+        "creatorId": creator_id,
+        "creatorName": creator_name,
         "creatorType": "User",
         "creatorHasVerifiedBadge": False,
         "totalUpVotes": g["upVotes"],
@@ -663,14 +1302,15 @@ def game_list_item(place_id: int) -> dict:
 def place_details(place_id: int) -> dict:
     """Детали плейса: всегда доступен для запуска (isPlayable = true)."""
     g = game_entry(place_id)
+    creator_id, creator_name = creator_info()
     return {
         "placeId": place_id,
         "name": g["name"],
         "description": g["description"],
         "sourceName": g["name"],
         "sourceDescription": g["description"],
-        "builder": current_name(),
-        "builderId": 1,
+        "builder": creator_name,
+        "builderId": creator_id,
         "hasVerifiedBadge": False,
         "isPlayable": True,
         "reasonProhibited": "None",
@@ -684,14 +1324,15 @@ def place_details(place_id: int) -> dict:
 def universe_details(universe_id: int) -> dict:
     """Детали вселенной для GET /v1/games?universeIds=..."""
     g = game_entry(universe_id)
+    creator_id, creator_name = creator_info()
     return {
         "id": universe_id,
         "rootPlaceId": universe_id,
         "name": g["name"],
         "description": g["description"],
         "creator": {
-            "id": 1,
-            "name": current_name(),
+            "id": creator_id,
+            "name": creator_name,
             "type": "User",
             "hasVerifiedBadge": False,
         },
@@ -709,7 +1350,6 @@ def universe_details(universe_id: int) -> dict:
     }
 
 
-# 12.1. Категории витрины
 @app.get("/v1/games/sorts")
 async def games_sorts():
     return {
@@ -717,17 +1357,15 @@ async def games_sorts():
         "timeFilters": [],
         "genreFilters": [],
         "gameFilters": [],
-        # Список игр на случай, если старый клиент ищет его в этом же ответе
-        "games": [game_list_item(i) for i in GAMES],
+        "games": [game_list_item(g["id"]) for g in all_games()],
     }
 
 
-# 12.2. Список игр
 @app.get("/v1/games/list")
 @app.get("/games/list-json")
 async def games_list():
     return {
-        "games": [game_list_item(i) for i in GAMES],
+        "games": [game_list_item(g["id"]) for g in all_games()],
         "sorts": [popular_sort()],
         "suggestedKeyword": None,
         "correctedKeyword": None,
@@ -735,25 +1373,22 @@ async def games_list():
     }
 
 
-# 12.3. Детали плейсов (по placeIds)
 @app.get("/v1/games/multiget-place-details")
 async def multiget_place_details(request: Request):
-    ids = parse_ids(request, "placeIds") or list(GAMES)
+    ids = parse_ids(request, "placeIds") or [g["id"] for g in all_games()]
     return [place_details(i) for i in ids]
 
 
-# 12.4. Детали игр (по universeIds или placeIds)
 @app.get("/v1/games")
 async def games_details(request: Request):
-    ids = parse_ids(request, "universeIds", "placeIds") or list(GAMES)
+    ids = parse_ids(request, "universeIds", "placeIds") or [g["id"] for g in all_games()]
     return {"data": [universe_details(i) for i in ids]}
 
 
-# 12.5. Рекомендации
 @app.get("/v1/games/recommendations/game/{universe_id}")
 async def game_recommendations(universe_id: str):
     return {
-        "games": [game_list_item(i) for i in GAMES],
+        "games": [game_list_item(g["id"]) for g in all_games()],
         "nextPageToken": None,
     }
 
@@ -761,6 +1396,7 @@ async def game_recommendations(universe_id: str):
 @app.get("/omni-recommendations")
 @app.post("/omni-recommendations")
 async def omni_recommendations():
+    games = all_games()
     return {
         "requestId": "test-request-id",
         "sorts": [
@@ -769,21 +1405,21 @@ async def omni_recommendations():
                 "topic": "Популярные",
                 "treatmentType": "Carousel",
                 "recommendationList": [
-                    {"contentType": "Game", "contentId": i} for i in GAMES
+                    {"contentType": "Game", "contentId": g["id"]} for g in games
                 ],
             }
         ],
         "contentMetadata": {
             "Game": {
-                str(i): {
-                    "rootPlaceId": i,
-                    "name": game_entry(i)["name"],
-                    "playerCount": game_entry(i)["playerCount"],
-                    "totalUpVotes": game_entry(i)["upVotes"],
+                str(g["id"]): {
+                    "rootPlaceId": g["id"],
+                    "name": g["name"],
+                    "playerCount": g["playerCount"],
+                    "totalUpVotes": g["upVotes"],
                     "totalDownVotes": 0,
                     "minimumAge": 0,
                 }
-                for i in GAMES
+                for g in games
             }
         },
         "nextPageToken": None,
@@ -791,7 +1427,7 @@ async def omni_recommendations():
 
 
 # ---------------------------------------------------------------------------
-# 13. Иконки (Thumbnails) и генератор PNG
+# 10. Иконки (Thumbnails) и генератор PNG
 # ---------------------------------------------------------------------------
 
 @app.get("/v1/games/icons")
@@ -863,123 +1499,62 @@ async def game_icon(target_id: str):
 
 
 # ---------------------------------------------------------------------------
-# 14. Каталог аксессуаров, покупка и редактор аватара
+# 11. Каталог, покупки, инвентарь
 # ---------------------------------------------------------------------------
 
-# Типы ассетов (числа как в каталоге 2021 года)
-ASSET_TYPE_NAMES = {
-    2: "T-Shirt", 8: "Hat", 11: "Shirt", 12: "Pants", 17: "Head", 18: "Face",
-    27: "Torso", 28: "RightArm", 29: "LeftArm", 30: "LeftLeg", 31: "RightLeg",
-}
-
-# Русские подписи типов (для веб-витрины)
-ASSET_TYPE_RU = {
-    2: "Футболка", 8: "Аксессуар", 11: "Рубашка", 12: "Штаны", 17: "Голова",
-    18: "Лицо", 27: "Торс", 28: "Правая рука", 29: "Левая рука",
-    30: "Левая нога", 31: "Правая нога",
-}
-
-# Категории витрины: аксессуары, одежда, части тела
-ASSET_CATEGORIES = {
-    8: "accessories",
-    2: "clothing", 11: "clothing", 12: "clothing",
-    17: "body", 18: "body", 27: "body", 28: "body", 29: "body",
-    30: "body", 31: "body",
-}
-
-# Типы, где можно носить только одну вещь (новая заменяет старую)
-SINGLE_SLOT_TYPES = [2, 11, 12, 17, 18, 27, 28, 29, 30, 31]
-
-# Стартовый набор: (id, название, assetType, описание). Всё бесплатно.
-_ITEM_DEFS = [
-    # Аксессуары (Hat)
-    (1001, "Admin Crown", 8, "Корона администратора."),
-    (1002, "Dominus Empyreus", 8, "Легендарный головной убор."),
-    (1003, "Valkyrie Helm", 8, "Шлем валькирии."),
-    (1004, "Classic Cap", 8, "Простая кепка."),
-    (1005, "Top Hat", 8, "Классический цилиндр."),
-    (1006, "Cowboy Hat", 8, "Ковбойская шляпа."),
-    # Рубашки
-    (2001, "Basic Blue Shirt", 11, "Простая синяя рубашка."),
-    (2002, "Red Hoodie", 11, "Красная толстовка."),
-    (2003, "Green Jacket", 11, "Зелёная куртка."),
-    # Штаны
-    (2101, "Basic Jeans", 12, "Обычные джинсы."),
-    (2102, "Black Pants", 12, "Чёрные штаны."),
-    (2103, "Khaki Shorts", 12, "Шорты цвета хаки."),
-    # Футболки
-    (2201, "DreamBlox Tee", 2, "Фирменная футболка DreamBlox."),
-    (2202, "Smile Tee", 2, "Футболка со смайлом."),
-    # Лица
-    (3001, "Smile", 18, "Классическая улыбка."),
-    (3002, "Cool Face", 18, "Крутое лицо."),
-    (3003, "Surprised", 18, "Удивлённое лицо."),
-    # Части тела
-    (4001, "Classic Head", 17, "Классическая голова."),
-    (4002, "Round Head", 17, "Круглая голова."),
-    (4101, "Classic Torso", 27, "Классический торс."),
-    (4102, "Broad Torso", 27, "Широкий торс."),
-    (4201, "Classic Right Arm", 28, "Классическая правая рука."),
-    (4202, "Classic Left Arm", 29, "Классическая левая рука."),
-    (4301, "Classic Left Leg", 30, "Классическая левая нога."),
-    (4302, "Classic Right Leg", 31, "Классическая правая нога."),
-]
-
-CATALOG_ITEMS = [
-    {"id": i, "name": n, "assetType": t, "price": 0, "description": d}
-    for i, n, t, d in _ITEM_DEFS
-]
-
-# Инвентарь пользователя (все стартовые вещи бесплатны и уже в нём)
-# и список надетых вещей (в памяти процесса)
-user_inventory = [it["id"] for it in CATALOG_ITEMS]
-wearing_assets = []
+def catalog_entry(it: dict) -> dict:
+    """Полная карточка товара для экранов каталога."""
+    creator_id, creator_name = creator_info()
+    return {
+        "id": it["id"],
+        "itemType": "Asset",
+        "assetType": it["assetType"],
+        "name": it["name"],
+        "description": it["description"],
+        "productId": it["id"],
+        "price": it["price"],
+        "creatorTargetId": creator_id,
+        "creatorName": creator_name,
+        "creatorType": "User",
+        "hasVerifiedBadge": False,
+        "favoriteCount": 0,
+        "purchaseCount": 0,
+        "itemStatus": [],
+        "itemRestrictions": [],
+    }
 
 
-def catalog_item(item_id: int) -> dict:
-    """Товар из каталога; для неизвестного id возвращаем заглушку."""
-    for item in CATALOG_ITEMS:
-        if item["id"] == item_id:
-            return item
-    return {"id": item_id, "name": f"Item {item_id}", "assetType": 8,
-            "price": 0, "description": ""}
-
-
-# 14.1. Поиск по каталогу (новый формат)
 @app.get("/v1/search/items")
+@app.get("/v1/search/items/details")
 async def search_items():
-    name = current_name()
     return {
         "keyword": None,
         "previousPageCursor": None,
         "nextPageCursor": None,
-        "data": [
-            {
-                "id": it["id"],
-                "itemType": "Asset",
-                "assetType": it["assetType"],
-                "name": it["name"],
-                "description": it["description"],
-                "productId": it["id"],
-                "price": it["price"],
-                "creatorTargetId": 1,
-                "creatorName": name,
-                "creatorType": "User",
-                "hasVerifiedBadge": False,
-                "favoriteCount": 0,
-                "purchaseCount": 0,
-                "itemStatus": [],
-                "itemRestrictions": [],
-            }
-            for it in CATALOG_ITEMS
-        ],
+        "data": [catalog_entry(it) for it in all_items()],
     }
 
 
-# 14.2. Каталог (старый формат)
+# Подробности по списку товаров (POST: {"items": [{"itemType": "Asset", "id": 1001}]})
+@app.post("/v1/catalog/items/details")
+async def catalog_items_details(request: Request):
+    body = await read_body(request)
+    wanted = []
+    items = body.get("items", [])
+    if isinstance(items, list):
+        for entry in items:
+            try:
+                wanted.append(int(entry.get("id")))
+            except (AttributeError, TypeError, ValueError):
+                continue
+    if not wanted:
+        wanted = [it["id"] for it in all_items()]
+    return {"data": [catalog_entry(catalog_item(i)) for i in wanted]}
+
+
 @app.get("/catalog/json")
 async def catalog_json():
-    name = current_name()
+    creator_id, creator_name = creator_info()
     return [
         {
             "AssetId": it["id"],
@@ -989,31 +1564,51 @@ async def catalog_json():
             "AssetTypeId": it["assetType"],
             "Price": it["price"],
             "PriceInRobux": it["price"],
-            "Creator": name,
-            "CreatorTargetId": 1,
+            "Creator": creator_name,
+            "CreatorTargetId": creator_id,
             "IsForSale": True,
             "IsNew": False,
             "Sales": 0,
             "FavoritedCount": 0,
         }
-        for it in CATALOG_ITEMS
+        for it in all_items()
     ]
 
 
-# 14.3. Покупка: добавляем товар в инвентарь
+# Покупка: бесплатное добавляется сразу, платное списывает Robux
 @app.post("/v1/purchases/products/{product_id}")
-async def purchase_product(product_id: int):
-    if product_id not in user_inventory:
-        user_inventory.append(product_id)
-    log.info("Покупка: товар %s, инвентарь: %s", product_id, user_inventory)
-    return {"purchased": True, "reason": "Success", "productId": product_id}
+async def purchase_product(product_id: int, request: Request):
+    user = get_user(request)
+    if not user:
+        return unauthorized()
+
+    def result(ok: bool, reason: str) -> dict:
+        return {"purchased": ok, "reason": reason, "productId": product_id}
+
+    item = find_item(product_id)
+    if not item:
+        return result(False, "ItemNotFound")
+    if product_id in user["inventory"]:
+        return result(False, "AlreadyOwned")
+    if item["price"] > 0 and not user["is_admin"]:
+        if user["robux"] < item["price"]:
+            return result(False, "InsufficientFunds")
+        db_exec("UPDATE users SET robux = robux - ? WHERE id = ?", (item["price"], user["id"]))
+
+    user["inventory"].append(product_id)
+    save_inventory(user)
+    log.info("Покупка: %s купил %s", user["name"], product_id)
+    return result(True, "Success")
 
 
-# 14.4. Инвентарь пользователя
+# Инвентарь пользователя
 @app.get("/v1/users/{user_id}/inventory")
 async def user_inventory_list(user_id: str):
+    target = get_user_by_id(user_id)
+    if not target:
+        return error_response(3, "The user is invalid or does not exist.", 404)
     data = []
-    for item_id in user_inventory:
+    for item_id in target["inventory"]:
         it = catalog_item(item_id)
         data.append(
             {
@@ -1028,54 +1623,14 @@ async def user_inventory_list(user_id: str):
     return {"previousPageCursor": None, "nextPageCursor": None, "data": data}
 
 
-# 14.5. Надеть вещи (список assetIds целиком заменяет текущий)
-@app.post("/v1/avatar/set-wearing-assets")
-async def set_wearing_assets(request: Request):
-    body = await read_body(request)
-    raw_ids = body.get("assetIds", [])
-    ids = []
-    if isinstance(raw_ids, list):
-        for value in raw_ids:
-            try:
-                ids.append(int(value))
-            except (TypeError, ValueError):
-                continue
-    wearing_assets[:] = ids
-    log.info("Надето: %s", wearing_assets)
-    return {"success": True}
+# ---------------------------------------------------------------------------
+# 12. Аватар: надетое, цвета тела, тип, пропорции
+# ---------------------------------------------------------------------------
 
-
-# Текущее состояние аватара (в памяти процесса).
-# "assets" — тот же список, что и wearing_assets (надетые вещи).
-player_avatar = {
-    "playerAvatarType": "R6",
-    # Классическая расцветка: игрок может менять её в редакторе аватара
-    "bodyColors": {
-        "headColorId": 24,
-        "torsoColorId": 23,
-        "rightArmColorId": 24,
-        "leftArmColorId": 24,
-        "rightLegColorId": 119,
-        "leftLegColorId": 119,
-    },
-    "scales": {
-        "height": 1.0,
-        "width": 1.0,
-        "head": 1.0,
-        "depth": 1.0,
-        "proportion": 0.0,
-        "bodyType": 0.0,
-    },
-    "assets": wearing_assets,
-}
-
-
-# 14.6. Аватар
-@app.get("/v1/avatar")
-@app.get("/v1/users/{user_id}/avatar")
-async def avatar(user_id: str = "1"):
+def avatar_payload(user: dict) -> dict:
+    av = user["avatar"]
     assets = []
-    for item_id in wearing_assets:
+    for item_id in av["assets"]:
         it = catalog_item(item_id)
         assets.append(
             {
@@ -1088,9 +1643,9 @@ async def avatar(user_id: str = "1"):
             }
         )
     return {
-        "scales": dict(player_avatar["scales"]),
-        "playerAvatarType": player_avatar["playerAvatarType"],
-        "bodyColors": dict(player_avatar["bodyColors"]),
+        "scales": dict(av["scales"]),
+        "playerAvatarType": av["playerAvatarType"],
+        "bodyColors": dict(av["bodyColors"]),
         "assets": assets,
         "defaultShirtApplied": False,
         "defaultPantsApplied": False,
@@ -1098,53 +1653,436 @@ async def avatar(user_id: str = "1"):
     }
 
 
-# 14.7. Цвета тела (цвет кожи): принимаем любые из шести ключей
+@app.get("/v1/avatar")
+async def my_avatar(request: Request):
+    user = get_user(request)
+    if not user:
+        return unauthorized()
+    return avatar_payload(user)
+
+
+@app.get("/v1/users/{user_id}/avatar")
+async def user_avatar(user_id: str):
+    target = get_user_by_id(user_id)
+    if not target:
+        return error_response(3, "The user is invalid or does not exist.", 404)
+    return avatar_payload(target)
+
+
+@app.get("/v1/users/{user_id}/currently-wearing")
+async def currently_wearing(user_id: str):
+    target = get_user_by_id(user_id)
+    return {"assetIds": list(target["avatar"]["assets"]) if target else []}
+
+
+# Надеть вещи (список assetIds целиком заменяет текущий)
+@app.post("/v1/avatar/set-wearing-assets")
+async def set_wearing_assets(request: Request):
+    user = get_user(request)
+    if not user:
+        return unauthorized()
+    body = await read_body(request)
+    raw_ids = body.get("assetIds", [])
+    ids = []
+    inventory_changed = False
+    if isinstance(raw_ids, list):
+        for value in raw_ids:
+            i = to_int(value)
+            if i is None or i in ids:
+                continue
+            if i in user["inventory"]:
+                ids.append(i)
+                continue
+            # Бесплатную вещь из каталога выдаём автоматически
+            item = find_item(i)
+            if item and item["price"] == 0:
+                user["inventory"].append(i)
+                inventory_changed = True
+                ids.append(i)
+    user["avatar"]["assets"] = ids
+    save_avatar(user)
+    if inventory_changed:
+        save_inventory(user)
+    log.info("Надето у %s: %s", user["name"], ids)
+    return {"success": True}
+
+
+# Цвета тела (цвет кожи): принимаем любые из шести ключей
 @app.post("/v1/avatar/set-body-colors")
 async def set_body_colors(request: Request):
+    user = get_user(request)
+    if not user:
+        return unauthorized()
     body = await read_body(request)
     # Цвета могут прийти на верхнем уровне или внутри объекта "bodyColors"
     if isinstance(body.get("bodyColors"), dict):
         body = body["bodyColors"]
-    for key in player_avatar["bodyColors"]:
-        try:
-            player_avatar["bodyColors"][key] = int(body[key])
-        except (KeyError, TypeError, ValueError):
-            continue
+    for key in user["avatar"]["bodyColors"]:
+        value = to_int(body.get(key))
+        if value is not None:
+            user["avatar"]["bodyColors"][key] = value
+    save_avatar(user)
     return {"success": True}
 
 
-# 14.8. Тип аватара: R6 или R15
+# Тип аватара: R6 или R15
 @app.post("/v1/avatar/set-player-avatar-type")
 async def set_player_avatar_type(request: Request):
+    user = get_user(request)
+    if not user:
+        return unauthorized()
     body = await read_body(request)
     value = str(body.get("playerAvatarType", "")).upper()
     if value in ("R6", "R15"):
-        player_avatar["playerAvatarType"] = value
+        user["avatar"]["playerAvatarType"] = value
+        save_avatar(user)
         return {"success": True}
     return {"success": False}
 
 
-# 14.9. Пропорции тела
+# Пропорции тела
 @app.post("/v1/avatar/set-scales")
 async def set_scales(request: Request):
+    user = get_user(request)
+    if not user:
+        return unauthorized()
     body = await read_body(request)
-    for key in player_avatar["scales"]:
+    for key in user["avatar"]["scales"]:
         try:
-            player_avatar["scales"][key] = float(body[key])
+            user["avatar"]["scales"][key] = float(body[key])
         except (KeyError, TypeError, ValueError):
             continue
+    save_avatar(user)
     return {"success": True}
 
 
-# 14.10. Перерисовка миниатюры и список надетого
 @app.post("/v1/avatar/redraw-thumbnail")
 async def redraw_thumbnail():
     return {"success": True}
 
 
-@app.get("/v1/users/{user_id}/currently-wearing")
-async def currently_wearing(user_id: str):
-    return {"assetIds": list(wearing_assets)}
+# ---------------------------------------------------------------------------
+# 13. Правила редактора аватара и внешний вид персонажа в 3D-игре
+# ---------------------------------------------------------------------------
+
+# Стандартные цвета BrickColor: (id, название, hex)
+BRICK_COLORS = [
+    (1, "White", "#F2F3F3"), (5, "Brick yellow", "#D7C59A"),
+    (18, "Nougat", "#CC8E69"), (21, "Bright red", "#C4281C"),
+    (23, "Bright blue", "#0D69AC"), (24, "Bright yellow", "#F5CD30"),
+    (26, "Black", "#1B2A35"), (28, "Dark green", "#287F47"),
+    (37, "Bright green", "#4B974B"), (102, "Medium blue", "#6E99CA"),
+    (105, "Br. yellowish orange", "#E29B40"), (106, "Bright orange", "#DA8541"),
+    (119, "Br. yellowish green", "#A4BD47"), (125, "Light orange", "#EAB892"),
+    (194, "Medium stone grey", "#A3A2A5"), (199, "Dark stone grey", "#635F62"),
+    (217, "Brown", "#7C5C46"), (226, "Cool yellow", "#FDEA8D"),
+]
+
+# Базовая (укороченная) палитра для первого экрана выбора цвета
+BASIC_BRICK_COLOR_IDS = [1, 5, 18, 125, 217, 26, 194, 21, 23, 24, 28, 105]
+
+
+def brick_color_entries(ids=None) -> list:
+    return [
+        {"brickColorId": cid, "hexColor": hex_value, "name": name}
+        for cid, name, hex_value in BRICK_COLORS
+        if ids is None or cid in ids
+    ]
+
+
+@app.get("/v1/avatar-rules")
+async def avatar_rules():
+    return {
+        "playerAvatarTypes": ["R6", "R15"],
+        "scales": {
+            "height": {"min": 0.9, "max": 1.05, "increment": 0.01},
+            "width": {"min": 0.7, "max": 1.0, "increment": 0.01},
+            "head": {"min": 0.95, "max": 1.0, "increment": 0.01},
+            "proportion": {"min": 0.0, "max": 1.0, "increment": 0.01},
+            "bodyType": {"min": 0.0, "max": 1.0, "increment": 0.01},
+        },
+        "wearableAssetTypes": [
+            {"maxNumber": 3, "id": 8, "name": "Hat"},
+            {"maxNumber": 1, "id": 2, "name": "T-Shirt"},
+            {"maxNumber": 1, "id": 11, "name": "Shirt"},
+            {"maxNumber": 1, "id": 12, "name": "Pants"},
+            {"maxNumber": 1, "id": 18, "name": "Face"},
+            {"maxNumber": 1, "id": 17, "name": "Head"},
+            {"maxNumber": 1, "id": 27, "name": "Torso"},
+            {"maxNumber": 1, "id": 28, "name": "Right Arm"},
+            {"maxNumber": 1, "id": 29, "name": "Left Arm"},
+            {"maxNumber": 1, "id": 30, "name": "Left Leg"},
+            {"maxNumber": 1, "id": 31, "name": "Right Leg"},
+        ],
+        "bodyColorsPalette": brick_color_entries(),
+        "basicBodyColorsPalette": brick_color_entries(BASIC_BRICK_COLOR_IDS),
+        "minimumDeltaEBodyColorDifference": 11.4,
+        "proportionsAndBodyTypeEnabledForUser": True,
+        "defaultClothingAssetLists": {
+            "defaultShirtAssetIds": [],
+            "defaultPantsAssetIds": [],
+        },
+        "bundlesEnabledForUser": False,
+        "emotesEnabledForUser": False,
+    }
+
+
+# Что загружать для внешнего вида персонажа: цвета тела + надетые вещи,
+# для которых в папке assets/ есть файл (отсутствующие пропускаем)
+@app.get("/Asset/CharacterFetch.ashx")
+@app.get("/asset/characterfetch.ashx")
+async def character_fetch(request: Request):
+    raw_id = request.query_params.get("userId")
+    target = get_user_by_id(raw_id)
+    user_id = target["id"] if target else (to_int(raw_id) or 1)
+    base = public_base(request)
+    parts = [f"{base}/Asset/BodyColors.ashx?userId={user_id}"]
+    if target:
+        for item_id in target["avatar"]["assets"]:
+            if find_asset_file(str(item_id)):
+                parts.append(f"{base}/asset/?id={item_id}")
+    return Response(content=";".join(parts), media_type="text/plain")
+
+
+# Цвета тела в формате Roblox XML (для RCCService / Studio)
+@app.get("/Asset/BodyColors.ashx")
+@app.get("/asset/bodycolors.ashx")
+async def body_colors_xml(request: Request):
+    target = get_user_by_id(request.query_params.get("userId"))
+    c = target["avatar"]["bodyColors"] if target else default_avatar()["bodyColors"]
+    xml = (
+        '<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" '
+        'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+        'xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" '
+        'version="4">'
+        '<External>null</External><External>nil</External>'
+        '<Item class="BodyColors" referent="RBX0"><Properties>'
+        f'<int name="HeadColor">{c["headColorId"]}</int>'
+        f'<int name="LeftArmColor">{c["leftArmColorId"]}</int>'
+        f'<int name="LeftLegColor">{c["leftLegColorId"]}</int>'
+        '<string name="Name">Body Colors</string>'
+        f'<int name="RightArmColor">{c["rightArmColorId"]}</int>'
+        f'<int name="RightLegColor">{c["rightLegColorId"]}</int>'
+        f'<int name="TorsoColor">{c["torsoColorId"]}</int>'
+        '<bool name="archivable">true</bool>'
+        '</Properties></Item></roblox>'
+    )
+    return Response(content=xml, media_type="application/xml")
+
+
+# ---------------------------------------------------------------------------
+# 14. Друзья, поиск игроков и уведомления
+# ---------------------------------------------------------------------------
+
+def public_user(row) -> dict:
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "displayName": row["name"],
+        "hasVerifiedBadge": False,
+        "isOnline": is_online(row["id"]),
+    }
+
+
+def friends_of(user_id: int) -> list:
+    rows = db_all(
+        "SELECT u.id, u.name FROM friends f JOIN users u ON u.id = f.friend_id "
+        "WHERE f.user_id = ? ORDER BY u.name COLLATE NOCASE",
+        (user_id,),
+    )
+    return [public_user(r) for r in rows]
+
+
+def incoming_requests(user_id: int) -> list:
+    rows = db_all(
+        "SELECT u.id, u.name, fr.created_at FROM friend_requests fr "
+        "JOIN users u ON u.id = fr.from_id WHERE fr.to_id = ? ORDER BY fr.created_at DESC",
+        (user_id,),
+    )
+    result = []
+    for r in rows:
+        entry = public_user(r)
+        entry["friendRequest"] = {"sentAt": iso(r["created_at"]), "senderId": r["id"]}
+        result.append(entry)
+    return result
+
+
+def are_friends(a: int, b: int) -> bool:
+    return bool(db_one("SELECT 1 FROM friends WHERE user_id = ? AND friend_id = ?", (a, b)))
+
+
+def notify(user_id: int, text: str) -> None:
+    db_exec(
+        "INSERT INTO notifications (user_id, text, created_at) VALUES (?, ?, ?)",
+        (user_id, text[:300], time.time()),
+    )
+
+
+def make_friends(a: int, b: int) -> None:
+    with _db_lock:
+        _db.execute(
+            "DELETE FROM friend_requests WHERE (from_id = ? AND to_id = ?) "
+            "OR (from_id = ? AND to_id = ?)",
+            (a, b, b, a),
+        )
+        _db.execute("INSERT OR IGNORE INTO friends (user_id, friend_id) VALUES (?, ?)", (a, b))
+        _db.execute("INSERT OR IGNORE INTO friends (user_id, friend_id) VALUES (?, ?)", (b, a))
+        _db.commit()
+
+
+@app.get("/v1/users/{user_id}/friends")
+async def user_friends(user_id: str):
+    uid = to_int(user_id)
+    return {"data": friends_of(uid) if uid else []}
+
+
+@app.get("/v1/users/{user_id}/friends/count")
+async def user_friends_count(user_id: str):
+    uid = to_int(user_id)
+    return {"count": len(friends_of(uid)) if uid else 0}
+
+
+@app.get("/v1/my/friends/count")
+async def my_friends_count(request: Request):
+    user = get_user(request)
+    if not user:
+        return unauthorized()
+    return {"count": len(friends_of(user["id"]))}
+
+
+@app.get("/v1/user/friend-requests/count")
+async def friend_requests_count(request: Request):
+    user = get_user(request)
+    if not user:
+        return unauthorized()
+    return {"count": len(incoming_requests(user["id"]))}
+
+
+@app.get("/v1/my/friends/requests")
+async def my_friend_requests(request: Request):
+    user = get_user(request)
+    if not user:
+        return unauthorized()
+    return {
+        "previousPageCursor": None,
+        "nextPageCursor": None,
+        "data": incoming_requests(user["id"]),
+    }
+
+
+@app.post("/v1/users/{target_id}/request-friendship")
+async def request_friendship(target_id: str, request: Request):
+    user = get_user(request)
+    if not user:
+        return unauthorized()
+    if not rate_allow(f"freq:{user['id']}", 30, 3600):
+        return error_response(5, "Too many friend requests. Try again later.", 429)
+    target = get_user_by_id(target_id)
+    if not target or target["id"] == user["id"]:
+        return error_response(1, "The target user is invalid or does not exist.")
+    if are_friends(user["id"], target["id"]):
+        return {"success": True}
+    # Встречная заявка уже есть — сразу становимся друзьями
+    if db_one("SELECT 1 FROM friend_requests WHERE from_id = ? AND to_id = ?",
+              (target["id"], user["id"])):
+        make_friends(user["id"], target["id"])
+        notify(target["id"], f"{user['name']} принял(а) вашу заявку в друзья")
+    else:
+        db_exec(
+            "INSERT OR IGNORE INTO friend_requests (from_id, to_id, created_at) VALUES (?, ?, ?)",
+            (user["id"], target["id"], time.time()),
+        )
+        notify(target["id"], f"{user['name']} хочет добавить вас в друзья")
+    return {"success": True}
+
+
+@app.post("/v1/users/{target_id}/accept-friend-request")
+async def accept_friend_request(target_id: str, request: Request):
+    user = get_user(request)
+    if not user:
+        return unauthorized()
+    tid = to_int(target_id)
+    if tid is None or not db_one(
+        "SELECT 1 FROM friend_requests WHERE from_id = ? AND to_id = ?", (tid, user["id"])
+    ):
+        return error_response(2, "The friend request does not exist.")
+    make_friends(user["id"], tid)
+    notify(tid, f"{user['name']} принял(а) вашу заявку в друзья")
+    return {"success": True}
+
+
+@app.post("/v1/users/{target_id}/decline-friend-request")
+async def decline_friend_request(target_id: str, request: Request):
+    user = get_user(request)
+    if not user:
+        return unauthorized()
+    tid = to_int(target_id)
+    if tid is not None:
+        db_exec("DELETE FROM friend_requests WHERE from_id = ? AND to_id = ?", (tid, user["id"]))
+    return {"success": True}
+
+
+@app.post("/v1/users/{target_id}/unfriend")
+async def unfriend(target_id: str, request: Request):
+    user = get_user(request)
+    if not user:
+        return unauthorized()
+    tid = to_int(target_id)
+    if tid is not None:
+        db_exec(
+            "DELETE FROM friends WHERE (user_id = ? AND friend_id = ?) "
+            "OR (user_id = ? AND friend_id = ?)",
+            (user["id"], tid, tid, user["id"]),
+        )
+    return {"success": True}
+
+
+# Поиск игроков по нику (только для авторизованных)
+@app.get("/v1/users/search")
+async def users_search(request: Request):
+    user = get_user(request)
+    if not user:
+        return unauthorized()
+    keyword = request.query_params.get("keyword", "").strip()[:20]
+    if not keyword:
+        return {"previousPageCursor": None, "nextPageCursor": None, "data": []}
+    escaped = keyword.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    rows = db_all(
+        "SELECT id, name FROM users WHERE name LIKE ? ESCAPE '\\' AND id != ? "
+        "AND banned = 0 ORDER BY name COLLATE NOCASE LIMIT 20",
+        (f"%{escaped}%", user["id"]),
+    )
+    return {
+        "previousPageCursor": None,
+        "nextPageCursor": None,
+        "data": [public_user(r) for r in rows],
+    }
+
+
+# Публичная карточка игрока (после статичных /v1/users/... маршрутов)
+@app.get("/v1/users/{user_id}")
+async def user_info(user_id: str):
+    target = get_user_by_id(user_id)
+    if not target:
+        return error_response(3, "The user is invalid or does not exist.", 404)
+    return {
+        "description": "",
+        "created": iso(target["created_at"]),
+        "isBanned": target["banned"],
+        "externalAppDisplayName": None,
+        "hasVerifiedBadge": False,
+        "id": target["id"],
+        "name": target["name"],
+        "displayName": target["name"],
+    }
+
+
+@app.get("/v2/stream-notifications/unread-count")
+async def stream_unread_count(request: Request):
+    user = get_user(request)
+    if not user:
+        return unauthorized()
+    return {"unreadNotifications": unread_count(user["id"]), "statusMessage": "Ok"}
 
 
 # ---------------------------------------------------------------------------
@@ -1153,14 +2091,16 @@ async def currently_wearing(user_id: str):
 
 PAGE_CSS = """
 :root { color-scheme: light dark; --bg: #f4f5f7; --fg: #1b1d21; --card: #ffffff;
-        --muted: #6b7280; --accent: #2563eb; }
+        --muted: #6b7280; --accent: #2563eb; --danger: #dc2626; }
 @media (prefers-color-scheme: dark) {
-  :root { --bg: #15171a; --fg: #eceef1; --card: #1f2227; --muted: #9aa1ab; --accent: #4f8cff; }
+  :root { --bg: #15171a; --fg: #eceef1; --card: #1f2227; --muted: #9aa1ab;
+          --accent: #4f8cff; --danger: #f87171; }
 }
 * { box-sizing: border-box; }
 body { margin: 0; padding: 16px; background: var(--bg); color: var(--fg);
        font-family: -apple-system, "Segoe UI", Roboto, Arial, sans-serif; }
 h1 { font-size: 20px; margin: 0 0 16px; }
+h2 { font-size: 15px; margin: 16px 0 8px; color: var(--muted); font-weight: 600; }
 .empty { color: var(--muted); text-align: center; padding: 48px 16px; font-size: 16px; }
 .grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
 .card { background: var(--card); border-radius: 12px; padding: 12px; text-align: center; }
@@ -1169,36 +2109,172 @@ h1 { font-size: 20px; margin: 0 0 16px; }
 .price { color: var(--muted); font-size: 13px; margin-bottom: 8px; }
 button { width: 100%; padding: 10px; border: 0; border-radius: 8px;
          background: var(--accent); color: #fff; font-size: 15px; font-weight: 600; }
+button.small { width: auto; padding: 6px 12px; font-size: 13px; margin-left: 6px; }
+button.danger { background: var(--danger); }
+.panel { background: var(--card); border-radius: 12px; padding: 16px; margin-bottom: 12px; }
+.big { font-size: 28px; font-weight: 700; margin: 4px 0; word-break: break-word; }
+.muted { color: var(--muted); font-size: 14px; line-height: 1.5; }
+.row { display: flex; justify-content: space-between; align-items: center; gap: 12px;
+       padding: 10px 0; border-bottom: 1px solid rgba(128, 128, 128, 0.25); }
+.row:last-child { border-bottom: 0; }
+.row span:first-child { color: var(--muted); }
+.row span:last-child { font-weight: 600; text-align: right; }
+ol { padding-left: 20px; margin: 0; line-height: 1.6; }
+li { margin-bottom: 8px; }
+input[type=text], input[type=number], input[type=password] {
+  width: 100%; padding: 10px; margin: 4px 0 10px; border-radius: 8px; font-size: 15px;
+  border: 1px solid rgba(128, 128, 128, 0.5); background: var(--bg); color: var(--fg); }
+label { display: block; font-size: 13px; color: var(--muted); }
+label.check { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; color: var(--fg); }
+.btns { display: flex; gap: 8px; }
 """
 
 
-def html_page(title: str, body: str, script: str = "") -> HTMLResponse:
+def render_page(title: str, body: str, script: str = "", extra_css: str = "") -> HTMLResponse:
     """Оборачивает содержимое в мобильную HTML-страницу."""
     script_tag = f"<script>{script}</script>" if script else ""
     page = (
         '<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
-        f"<title>{html.escape(title)}</title><style>{PAGE_CSS}</style></head>"
-        f"<body>{body}{script_tag}</body></html>"
+        f"<title>{html.escape(title)}</title><style>{PAGE_CSS}{extra_css}</style>"
+        f"</head><body>{body}{script_tag}</body></html>"
     )
     return HTMLResponse(page)
 
 
-@app.get("/users/friends")
-async def page_friends():
-    return html_page(
-        "Друзья DreamBlox",
-        "<h1>Друзья DreamBlox</h1><div class='empty'>Список друзей пока пуст</div>",
+def login_needed(title: str) -> HTMLResponse:
+    return render_page(
+        title,
+        f"<h1>{html.escape(title)}</h1><div class='empty'>Войдите в аккаунт, чтобы продолжить</div>",
     )
 
+
+# --- Друзья ---------------------------------------------------------------
+
+FRIENDS_JS = """
+function call(url) {
+  return fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{}"
+  });
+}
+document.addEventListener("click", function (e) {
+  var b = e.target.closest("button[data-act]");
+  if (!b) { return; }
+  b.disabled = true;
+  call("/v1/users/" + b.dataset.id + "/" + b.dataset.act).then(function () {
+    location.reload();
+  });
+});
+document.getElementById("find").addEventListener("click", function () {
+  var q = document.getElementById("q").value.trim();
+  var box = document.getElementById("results");
+  box.textContent = "";
+  if (!q) { return; }
+  fetch("/v1/users/search?keyword=" + encodeURIComponent(q))
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      var list = d.data || [];
+      if (!list.length) { box.textContent = "Никого не найдено"; return; }
+      list.forEach(function (u) {
+        var row = document.createElement("div");
+        row.className = "row";
+        var name = document.createElement("span");
+        name.textContent = u.name;
+        var cell = document.createElement("span");
+        var btn = document.createElement("button");
+        btn.className = "small";
+        btn.textContent = "Добавить";
+        btn.dataset.act = "request-friendship";
+        btn.dataset.id = u.id;
+        cell.appendChild(btn);
+        row.appendChild(name);
+        row.appendChild(cell);
+        box.appendChild(row);
+      });
+    });
+});
+"""
+
+
+def person_row(p: dict, buttons: str) -> str:
+    dot = "🟢" if p["isOnline"] else "⚪"
+    return (
+        f"<div class='row'><span>{dot} {html.escape(p['name'])}</span>"
+        f"<span>{buttons}</span></div>"
+    )
+
+
+def act_button(act: str, label: str, uid: int, cls: str = "small") -> str:
+    return f"<button class='{cls}' data-act='{act}' data-id='{uid}'>{label}</button>"
+
+
+@app.get("/users/friends")
+async def page_friends(request: Request):
+    user = get_user(request)
+    if not user:
+        return login_needed("Друзья DreamBlox")
+
+    requests_html = "".join(
+        person_row(
+            p,
+            act_button("accept-friend-request", "Принять", p["id"])
+            + act_button("decline-friend-request", "Отклонить", p["id"], "small danger"),
+        )
+        for p in incoming_requests(user["id"])
+    )
+    friends_html = "".join(
+        person_row(p, act_button("unfriend", "Убрать", p["id"], "small danger"))
+        for p in friends_of(user["id"])
+    )
+
+    body = "<h1>Друзья DreamBlox</h1>"
+    if requests_html:
+        body += f"<h2>Заявки в друзья</h2><div class='panel'>{requests_html}</div>"
+    body += "<h2>Мои друзья</h2>"
+    body += (
+        f"<div class='panel'>{friends_html}</div>"
+        if friends_html
+        else "<div class='panel muted'>Список друзей пока пуст</div>"
+    )
+    body += (
+        "<h2>Найти игрока</h2><div class='panel'>"
+        "<input id='q' type='text' placeholder='Ник игрока' maxlength='20'>"
+        "<button id='find'>Искать</button><div id='results' class='muted'></div></div>"
+    )
+    return render_page("Друзья DreamBlox", body, FRIENDS_JS)
+
+
+# --- Уведомления ----------------------------------------------------------
 
 @app.get("/notificationstream/embedded")
-async def page_notifications():
-    return html_page(
-        "Уведомления DreamBlox",
-        "<h1>Уведомления DreamBlox</h1><div class='empty'>Новых уведомлений нет</div>",
-    )
+async def page_notifications(request: Request):
+    user = get_user(request)
+    if not user:
+        return login_needed("Уведомления DreamBlox")
 
+    rows = db_all(
+        "SELECT text, created_at FROM notifications WHERE user_id = ? "
+        "ORDER BY id DESC LIMIT 50",
+        (user["id"],),
+    )
+    # Открытие страницы = все уведомления прочитаны
+    db_exec("UPDATE notifications SET is_read = 1 WHERE user_id = ?", (user["id"],))
+
+    body = "<h1>Уведомления DreamBlox</h1>"
+    if rows:
+        body += "".join(
+            f"<div class='panel'>{html.escape(r['text'])}"
+            f"<div class='muted'>{iso(r['created_at'])}</div></div>"
+            for r in rows
+        )
+    else:
+        body += "<div class='empty'>Новых уведомлений нет</div>"
+    return render_page("Уведомления DreamBlox", body)
+
+
+# --- Каталог --------------------------------------------------------------
 
 # Цвета тела для витрины: (id цвета, hex)
 BODY_COLOR_PALETTE = [
@@ -1213,7 +2289,6 @@ CATALOG_CATEGORIES = [
 ]
 
 CATALOG_CSS = """
-h2 { font-size: 15px; margin: 16px 0 8px; color: var(--muted); font-weight: 600; }
 .row-scroll { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 4px; }
 .chip { width: auto; padding: 8px 14px; background: var(--card); color: var(--fg);
         font-size: 14px; white-space: nowrap; }
@@ -1292,8 +2367,13 @@ refresh();
 
 
 @app.get("/catalog")
-async def page_catalog():
-    current_color = player_avatar["bodyColors"]["headColorId"]
+async def page_catalog(request: Request):
+    user = get_user(request)
+    if not user:
+        return login_needed("Каталог DreamBlox")
+
+    current_color = user["avatar"]["bodyColors"]["headColorId"]
+    worn_ids = user["avatar"]["assets"]
 
     chips = "".join(
         f"<button class='chip{' active' if key == 'all' else ''}' "
@@ -1310,7 +2390,7 @@ async def page_catalog():
         )
 
     cards = []
-    for it in CATALOG_ITEMS:
+    for it in all_items():
         asset_type = it["assetType"]
         category = ASSET_CATEGORIES.get(asset_type, "accessories")
         type_title = ASSET_TYPE_RU.get(asset_type, "Вещь")
@@ -1334,45 +2414,13 @@ async def page_catalog():
         f"<div class='grid'>{''.join(cards)}</div>"
     )
     script = (
-        CATALOG_JS.replace("__WORN__", json.dumps(wearing_assets))
+        CATALOG_JS.replace("__WORN__", json.dumps(worn_ids))
         .replace("__SINGLE__", json.dumps(SINGLE_SLOT_TYPES))
     )
-    page = (
-        '<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8">'
-        '<meta name="viewport" content="width=device-width, initial-scale=1">'
-        f"<title>Каталог DreamBlox</title><style>{PAGE_CSS}{CATALOG_CSS}</style>"
-        f"</head><body>{body}<script>{script}</script></body></html>"
-    )
-    return HTMLResponse(page)
+    return render_page("Каталог DreamBlox", body, script, CATALOG_CSS)
 
 
-# Дополнительные стили для страниц баланса, условий и аккаунта
-EXTRA_CSS = """
-.panel { background: var(--card); border-radius: 12px; padding: 16px; margin-bottom: 12px; }
-.big { font-size: 28px; font-weight: 700; margin: 4px 0; word-break: break-word; }
-.muted { color: var(--muted); font-size: 14px; line-height: 1.5; }
-.row { display: flex; justify-content: space-between; gap: 12px; padding: 12px 0;
-       border-bottom: 1px solid rgba(128, 128, 128, 0.25); }
-.row:last-child { border-bottom: 0; }
-.row span:first-child { color: var(--muted); }
-.row span:last-child { font-weight: 600; text-align: right; }
-ol { padding-left: 20px; margin: 0; line-height: 1.6; }
-li { margin-bottom: 8px; }
-"""
-
-
-def styled_page(title: str, body: str, script: str = "") -> HTMLResponse:
-    """Мобильная страница с базовыми и дополнительными стилями."""
-    script_tag = f"<script>{script}</script>" if script else ""
-    page = (
-        '<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8">'
-        '<meta name="viewport" content="width=device-width, initial-scale=1">'
-        f"<title>{html.escape(title)}</title>"
-        f"<style>{PAGE_CSS}{EXTRA_CSS}</style></head>"
-        f"<body>{body}{script_tag}</body></html>"
-    )
-    return HTMLResponse(page)
-
+# --- Баланс, условия, аккаунт ---------------------------------------------
 
 # JS страницы баланса: кнопка увеличивает отображаемое число (только на экране)
 ROBUX_JS = """
@@ -1386,17 +2434,21 @@ document.getElementById("topup").addEventListener("click", function () {
 
 
 @app.get("/upgrades/robux")
-async def page_robux():
+async def page_robux(request: Request):
+    user = get_user(request)
+    if not user:
+        return login_needed("Баланс DreamBlox")
+    balance = balance_of(user)
+    status = "Режим разработчика / Администратор" if user["is_admin"] else "Игрок DreamBlox"
     body = (
         "<h1>Баланс DreamBlox</h1>"
         "<div class='panel'>"
-        f"<div class='big'><span id='balance'>{ROBUX_BALANCE:,}</span> Robux</div>"
-        "<div class='muted'>Режим разработчика / Администратор</div>"
+        f"<div class='big'><span id='balance'>{balance:,}</span> Robux</div>"
+        f"<div class='muted'>{status}</div>"
         "</div>"
         "<button id='topup'>Пополнить +1000</button>"
     )
-    script = ROBUX_JS.replace("__BALANCE__", str(ROBUX_BALANCE))
-    return styled_page("Баланс DreamBlox", body, script)
+    return render_page("Баланс DreamBlox", body, ROBUX_JS.replace("__BALANCE__", str(balance)))
 
 
 @app.get("/info/terms")
@@ -1414,179 +2466,269 @@ async def page_terms():
         "<li>Сервис работает «как есть», без гарантий доступности.</li>"
         "</ol></div>"
     )
-    return styled_page("Условия использования DreamBlox", body)
+    return render_page("Условия использования DreamBlox", body)
 
 
 @app.get("/my/account")
-async def page_account():
-    name = html.escape(current_name())
+async def page_account(request: Request):
+    user = get_user(request)
+    if not user:
+        return login_needed("Настройки аккаунта")
+    status = "Администратор DreamBlox" if user["is_admin"] else "Игрок DreamBlox"
     body = (
         "<h1>Настройки аккаунта</h1>"
         "<div class='panel'>"
-        f"<div class='row'><span>Ник</span><span>{name}</span></div>"
-        "<div class='row'><span>ID</span><span>1</span></div>"
-        "<div class='row'><span>Статус</span><span>Администратор DreamBlox</span></div>"
+        f"<div class='row'><span>Ник</span><span>{html.escape(user['name'])}</span></div>"
+        f"<div class='row'><span>ID</span><span>{user['id']}</span></div>"
+        f"<div class='row'><span>Статус</span><span>{status}</span></div>"
         "</div>"
     )
-    return styled_page("Настройки аккаунта", body)
+    return render_page("Настройки аккаунта", body)
 
 
 # ---------------------------------------------------------------------------
-# 16. Нативный магазин приложения (экран Shop): баланс и детали товаров
+# 16. Админ-панель (/admin). Доступ по паролю из ADMIN_PASSWORD, логин: admin
 # ---------------------------------------------------------------------------
 
-def catalog_entry(it: dict) -> dict:
-    """Полная карточка товара для экранов каталога."""
-    return {
-        "id": it["id"],
-        "itemType": "Asset",
-        "assetType": it["assetType"],
-        "name": it["name"],
-        "description": it["description"],
-        "productId": it["id"],
-        "price": it["price"],
-        "creatorTargetId": 1,
-        "creatorName": current_name(),
-        "creatorType": "User",
-        "hasVerifiedBadge": False,
-        "favoriteCount": 0,
-        "purchaseCount": 0,
-        "itemStatus": [],
-        "itemRestrictions": [],
-    }
+def admin_denied(request: Request) -> Optional[Response]:
+    """Возвращает ответ-отказ или None, если запрос от администратора."""
+    if not ADMIN_PASSWORD:
+        return HTMLResponse(
+            "<h3>Админ-панель выключена</h3>"
+            "<p>Задайте переменную окружения ADMIN_PASSWORD и перезапустите сервер.</p>",
+            status_code=503,
+        )
+    fail_key = f"adminfail:{client_ip(request)}"
+    if bucket_count(fail_key, 600) >= 10:
+        return Response("Too many attempts", status_code=429)
 
-
-# Баланс авторизованного пользователя (без id в пути)
-@app.get("/v1/user/currency")
-async def my_currency():
-    return {"robux": ROBUX_BALANCE}
-
-
-# Список товаров сразу с подробностями (GET)
-@app.get("/v1/search/items/details")
-async def search_items_details():
-    return {
-        "keyword": None,
-        "previousPageCursor": None,
-        "nextPageCursor": None,
-        "data": [catalog_entry(it) for it in CATALOG_ITEMS],
-    }
-
-
-# Подробности по списку товаров (POST: {"items": [{"itemType": "Asset", "id": 1001}]})
-@app.post("/v1/catalog/items/details")
-async def catalog_items_details(request: Request):
-    body = await read_body(request)
-    wanted = []
-    items = body.get("items", [])
-    if isinstance(items, list):
-        for entry in items:
-            try:
-                wanted.append(int(entry.get("id")))
-            except (AttributeError, TypeError, ValueError):
-                continue
-    if not wanted:
-        wanted = [it["id"] for it in CATALOG_ITEMS]
-    return {"data": [catalog_entry(catalog_item(i)) for i in wanted]}
-
-
-# ---------------------------------------------------------------------------
-# 17. Правила редактора аватара и внешний вид персонажа в 3D-игре
-# ---------------------------------------------------------------------------
-
-# Стандартные цвета BrickColor: (id, название, hex)
-BRICK_COLORS = [
-    (1, "White", "#F2F3F3"), (5, "Brick yellow", "#D7C59A"),
-    (18, "Nougat", "#CC8E69"), (21, "Bright red", "#C4281C"),
-    (23, "Bright blue", "#0D69AC"), (24, "Bright yellow", "#F5CD30"),
-    (26, "Black", "#1B2A35"), (28, "Dark green", "#287F47"),
-    (37, "Bright green", "#4B974B"), (102, "Medium blue", "#6E99CA"),
-    (105, "Br. yellowish orange", "#E29B40"), (106, "Bright orange", "#DA8541"),
-    (119, "Br. yellowish green", "#A4BD47"), (125, "Light orange", "#EAB892"),
-    (194, "Medium stone grey", "#A3A2A5"), (199, "Dark stone grey", "#635F62"),
-    (217, "Brown", "#7C5C46"), (226, "Cool yellow", "#FDEA8D"),
-]
-
-# Базовая (укороченная) палитра для первого экрана выбора цвета
-BASIC_BRICK_COLOR_IDS = [1, 5, 18, 125, 217, 26, 194, 21, 23, 24, 28, 105]
-
-
-def brick_color_entries(ids=None) -> list:
-    return [
-        {"brickColorId": cid, "hexColor": hex_value, "name": name}
-        for cid, name, hex_value in BRICK_COLORS
-        if ids is None or cid in ids
-    ]
-
-
-@app.get("/v1/avatar-rules")
-async def avatar_rules():
-    return {
-        "playerAvatarTypes": ["R6", "R15"],
-        "scales": {
-            "height": {"min": 0.9, "max": 1.05, "increment": 0.01},
-            "width": {"min": 0.7, "max": 1.0, "increment": 0.01},
-            "head": {"min": 0.95, "max": 1.0, "increment": 0.01},
-            "proportion": {"min": 0.0, "max": 1.0, "increment": 0.01},
-            "bodyType": {"min": 0.0, "max": 1.0, "increment": 0.01},
-        },
-        "wearableAssetTypes": [
-            {"maxNumber": 3, "id": 8, "name": "Hat"},
-            {"maxNumber": 1, "id": 2, "name": "T-Shirt"},
-            {"maxNumber": 1, "id": 11, "name": "Shirt"},
-            {"maxNumber": 1, "id": 12, "name": "Pants"},
-            {"maxNumber": 1, "id": 18, "name": "Face"},
-            {"maxNumber": 1, "id": 17, "name": "Head"},
-            {"maxNumber": 1, "id": 27, "name": "Torso"},
-            {"maxNumber": 1, "id": 28, "name": "Right Arm"},
-            {"maxNumber": 1, "id": 29, "name": "Left Arm"},
-            {"maxNumber": 1, "id": 30, "name": "Left Leg"},
-            {"maxNumber": 1, "id": 31, "name": "Right Leg"},
-        ],
-        "bodyColorsPalette": brick_color_entries(),
-        "basicBodyColorsPalette": brick_color_entries(BASIC_BRICK_COLOR_IDS),
-        "minimumDeltaEBodyColorDifference": 11.4,
-        "proportionsAndBodyTypeEnabledForUser": True,
-        "defaultClothingAssetLists": {
-            "defaultShirtAssetIds": [],
-            "defaultPantsAssetIds": [],
-        },
-        "bundlesEnabledForUser": False,
-        "emotesEnabledForUser": False,
-    }
-
-
-# Что загружать для внешнего вида персонажа: ссылка на цвета тела
-@app.get("/Asset/CharacterFetch.ashx")
-@app.get("/asset/characterfetch.ashx")
-async def character_fetch(request: Request):
-    url = f"{public_base(request)}/Asset/BodyColors.ashx?userId=1"
-    return Response(content=url, media_type="text/plain")
-
-
-# Цвета тела в формате Roblox XML (для RCCService / Studio)
-@app.get("/Asset/BodyColors.ashx")
-@app.get("/asset/bodycolors.ashx")
-async def body_colors_xml():
-    c = player_avatar["bodyColors"]
-    xml = (
-        '<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" '
-        'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
-        'xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" '
-        'version="4">'
-        '<External>null</External><External>nil</External>'
-        '<Item class="BodyColors" referent="RBX0"><Properties>'
-        f'<int name="HeadColor">{c["headColorId"]}</int>'
-        f'<int name="LeftArmColor">{c["leftArmColorId"]}</int>'
-        f'<int name="LeftLegColor">{c["leftLegColorId"]}</int>'
-        '<string name="Name">Body Colors</string>'
-        f'<int name="RightArmColor">{c["rightArmColorId"]}</int>'
-        f'<int name="RightLegColor">{c["rightLegColorId"]}</int>'
-        f'<int name="TorsoColor">{c["torsoColorId"]}</int>'
-        '<bool name="archivable">true</bool>'
-        '</Properties></Item></roblox>'
+    header = request.headers.get("authorization", "")
+    if header.lower().startswith("basic "):
+        try:
+            decoded = base64.b64decode(header[6:]).decode("utf-8")
+        except Exception:
+            decoded = ":"
+        username, _, password = decoded.partition(":")
+        if (
+            secrets.compare_digest(username.encode(), b"admin")
+            and secrets.compare_digest(password.encode(), ADMIN_PASSWORD.encode())
+        ):
+            return None
+        bucket_add(fail_key)  # считаем только неверные пароли
+    return Response(
+        "Unauthorized",
+        status_code=401,
+        headers={"WWW-Authenticate": 'Basic realm="DreamBlox Admin"'},
     )
-    return Response(content=xml, media_type="application/xml")
+
+
+def field(label: str, name: str, value="", kind: str = "text", extra: str = "") -> str:
+    return (
+        f"<label>{label}<input type='{kind}' name='{name}' "
+        f"value='{html.escape(str(value))}' {extra}></label>"
+    )
+
+
+@app.get("/admin")
+async def admin_dashboard(request: Request):
+    denied = admin_denied(request)
+    if denied:
+        return denied
+
+    # Пользователи
+    users_html = ""
+    for u in db_all("SELECT * FROM users ORDER BY id"):
+        users_html += (
+            "<form class='panel' method='post' action='/admin/users/update'>"
+            f"<input type='hidden' name='id' value='{u['id']}'>"
+            f"<b>#{u['id']} {html.escape(u['name'])}</b>"
+            + field("Robux", "robux", u["robux"], "number")
+            + field("Новый пароль (необязательно)", "password", "", "password",
+                    "autocomplete='new-password'")
+            + f"<label class='check'><input type='checkbox' name='admin' value='1'"
+            f"{' checked' if u['is_admin'] else ''}> Администратор</label>"
+            f"<label class='check'><input type='checkbox' name='banned' value='1'"
+            f"{' checked' if u['banned'] else ''}> Заблокирован</label>"
+            "<button>Сохранить</button></form>"
+        )
+
+    # Игры
+    games_html = ""
+    for g in all_games():
+        games_html += (
+            "<form class='panel' method='post' action='/admin/games/save'>"
+            f"<input type='hidden' name='id' value='{g['id']}'>"
+            f"<b>Игра #{g['id']}</b>"
+            + field("Название", "name", g["name"])
+            + field("Описание", "description", g["description"])
+            + field("Игроков онлайн", "player_count", g["playerCount"], "number")
+            + field("Лайков", "up_votes", g["upVotes"], "number")
+            + "<div class='btns'><button>Сохранить</button>"
+            "<button class='danger' formaction='/admin/games/delete'>Удалить</button></div></form>"
+        )
+    games_html += (
+        "<form class='panel' method='post' action='/admin/games/save'><b>Новая игра</b>"
+        + field("ID плейса", "id", "", "number")
+        + field("Название", "name")
+        + field("Описание", "description")
+        + field("Игроков онлайн", "player_count", 0, "number")
+        + field("Лайков", "up_votes", 0, "number")
+        + "<button>Добавить</button></form>"
+    )
+
+    # Каталог
+    items_html = ""
+    for it in all_items():
+        items_html += (
+            "<form class='panel' method='post' action='/admin/items/save'>"
+            f"<input type='hidden' name='id' value='{it['id']}'>"
+            f"<b>Вещь #{it['id']}</b>"
+            + field("Название", "name", it["name"])
+            + field("Тип ассета (8 шляпа, 11 рубашка, 12 штаны...)", "asset_type",
+                    it["assetType"], "number")
+            + field("Цена в Robux", "price", it["price"], "number")
+            + field("Описание", "description", it["description"])
+            + "<div class='btns'><button>Сохранить</button>"
+            "<button class='danger' formaction='/admin/items/delete'>Удалить</button></div></form>"
+        )
+    items_html += (
+        "<form class='panel' method='post' action='/admin/items/save'><b>Новая вещь</b>"
+        + field("ID ассета (имя файла в assets/)", "id", "", "number")
+        + field("Название", "name")
+        + field("Тип ассета", "asset_type", 8, "number")
+        + field("Цена в Robux", "price", 0, "number")
+        + field("Описание", "description")
+        + "<button>Добавить</button></form>"
+    )
+
+    body = (
+        "<h1>Админ-панель DreamBlox</h1>"
+        "<h2>Уведомление всем игрокам</h2>"
+        "<form class='panel' method='post' action='/admin/broadcast'>"
+        + field("Текст", "text", "", "text", "maxlength='300'")
+        + "<button>Отправить</button></form>"
+        f"<h2>Игроки</h2>{users_html}"
+        f"<h2>Игры</h2>{games_html}"
+        f"<h2>Каталог</h2>{items_html}"
+    )
+    return render_page("Админ-панель", body)
+
+
+def admin_done() -> RedirectResponse:
+    return RedirectResponse("/admin", status_code=303)
+
+
+@app.post("/admin/users/update")
+async def admin_users_update(request: Request):
+    denied = admin_denied(request)
+    if denied:
+        return denied
+    body = await read_body(request)
+    uid = to_int(body.get("id"))
+    if uid is None or not db_one("SELECT 1 FROM users WHERE id = ?", (uid,)):
+        return JSONResponse({"error": "Игрок не найден"}, status_code=404)
+
+    robux = max(0, to_int(body.get("robux")) or 0)
+    is_admin = 1 if body.get("admin") else 0
+    banned = 1 if body.get("banned") else 0
+    db_exec("UPDATE users SET robux = ?, is_admin = ?, banned = ? WHERE id = ?",
+            (robux, is_admin, banned, uid))
+
+    new_password = str(body.get("password") or "")
+    if new_password:
+        err = password_error(new_password)
+        if err:
+            return JSONResponse({"error": err[1]}, status_code=400)
+        pw_hash = await asyncio.to_thread(hash_password, new_password)
+        db_exec("UPDATE users SET pw_hash = ? WHERE id = ?", (pw_hash, uid))
+    # Блокировка или смена пароля завершают все сессии игрока
+    if banned or new_password:
+        db_exec("DELETE FROM sessions WHERE user_id = ?", (uid,))
+    log.info("Админ изменил игрока %s", uid)
+    return admin_done()
+
+
+@app.post("/admin/games/save")
+async def admin_games_save(request: Request):
+    denied = admin_denied(request)
+    if denied:
+        return denied
+    body = await read_body(request)
+    gid = to_int(body.get("id"))
+    name = str(body.get("name") or "").strip()[:80]
+    if gid is None or gid <= 0 or not name:
+        return JSONResponse({"error": "Нужны положительный ID и название"}, status_code=400)
+    db_exec(
+        "INSERT INTO games (id, name, description, player_count, up_votes) "
+        "VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET "
+        "name = excluded.name, description = excluded.description, "
+        "player_count = excluded.player_count, up_votes = excluded.up_votes",
+        (gid, name, str(body.get("description") or "")[:300],
+         max(0, to_int(body.get("player_count")) or 0),
+         max(0, to_int(body.get("up_votes")) or 0)),
+    )
+    return admin_done()
+
+
+@app.post("/admin/games/delete")
+async def admin_games_delete(request: Request):
+    denied = admin_denied(request)
+    if denied:
+        return denied
+    body = await read_body(request)
+    gid = to_int(body.get("id"))
+    if gid is not None:
+        db_exec("DELETE FROM games WHERE id = ?", (gid,))
+    return admin_done()
+
+
+@app.post("/admin/items/save")
+async def admin_items_save(request: Request):
+    denied = admin_denied(request)
+    if denied:
+        return denied
+    body = await read_body(request)
+    iid = to_int(body.get("id"))
+    name = str(body.get("name") or "").strip()[:80]
+    if iid is None or iid <= 0 or not name:
+        return JSONResponse({"error": "Нужны положительный ID и название"}, status_code=400)
+    db_exec(
+        "INSERT INTO catalog_items (id, name, asset_type, price, description) "
+        "VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET "
+        "name = excluded.name, asset_type = excluded.asset_type, "
+        "price = excluded.price, description = excluded.description",
+        (iid, name, to_int(body.get("asset_type")) or 8,
+         max(0, to_int(body.get("price")) or 0), str(body.get("description") or "")[:300]),
+    )
+    return admin_done()
+
+
+@app.post("/admin/items/delete")
+async def admin_items_delete(request: Request):
+    denied = admin_denied(request)
+    if denied:
+        return denied
+    body = await read_body(request)
+    iid = to_int(body.get("id"))
+    if iid is not None:
+        db_exec("DELETE FROM catalog_items WHERE id = ?", (iid,))
+    return admin_done()
+
+
+@app.post("/admin/broadcast")
+async def admin_broadcast(request: Request):
+    denied = admin_denied(request)
+    if denied:
+        return denied
+    body = await read_body(request)
+    text = str(body.get("text") or "").strip()[:300]
+    if text:
+        db_exec(
+            "INSERT INTO notifications (user_id, text, created_at) "
+            "SELECT id, ?, ? FROM users",
+            (text, time.time()),
+        )
+    return admin_done()
 
 
 # ---------------------------------------------------------------------------
